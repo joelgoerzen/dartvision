@@ -72,3 +72,44 @@ async def test_reads_frames_and_reconnects():
 def test_default_stream_url():
     assert CameraConfig(id="a", name="A", url="192.168.178.50").effective_stream_url == "http://192.168.178.50:81/stream"
     assert CameraConfig(id="a", name="A", url="http://10.0.0.5/").control_url == "http://10.0.0.5"
+
+
+def _settings(**over):
+    s = {"framesize": "HD", "quality": 10, "crop_supported": True, "crop": False, "crop_edit": False,
+         "crop_x": 640, "crop_y": 320, "crop_w": 1280, "crop_h": 1088, "crop_scale": 75,
+         "sensor_w": 2560, "sensor_h": 1920, "out_w": 1280, "out_h": 720, "center_x": 640.0, "center_y": 360.0}
+    s.update(over)
+    return s
+
+
+def test_optics_follow_the_firmware_settings():
+    posted = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(request.content)
+            # crop at (640, 320) 1280x1088 scaled to 75 %: 960x816, sensor centre (1280, 960) -> (480, 480)
+            return httpx.Response(200, json=_settings(crop=True, out_w=960, out_h=816, center_x=480.0, center_y=480.0))
+        return httpx.Response(200, json=_settings())
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            cam = NetworkCamera(CameraConfig(id="a", name="A", url="http://cam"), client)
+            assert cam.principal == (0.5, 0.5) and cam.crop == ""
+            await cam.get_settings()
+            assert cam.principal == (0.5, 0.5) and cam.crop == ""
+            await cam.set_settings({"crop": True})
+            assert cam.crop == "640,320,1280x1088@75"
+            assert cam.principal == pytest.approx((0.5, 480 / 816))
+            assert cam.status()["crop"] == "640,320,1280x1088@75"
+
+    asyncio.run(run())
+
+
+def test_optics_ignore_other_mjpeg_sources():
+    cam = NetworkCamera(CameraConfig(id="a", name="A", url="http://cam"), None)
+    cam.update_optics({"framesize": "HD"})          # older firmware without geometry fields
+    cam.update_optics({"out_w": 0, "out_h": 0})
+    assert cam.optics is None and cam.principal == (0.5, 0.5)
+    cam.update_optics(_settings(crop=True, crop_edit=True, out_w=800, out_h=600, center_x=400, center_y=300))
+    assert cam.crop == "" and cam.status()["crop_edit"] is True

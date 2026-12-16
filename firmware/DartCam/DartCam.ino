@@ -5,6 +5,7 @@
 //            /status      JSON: device, sensor, WLAN, stream statistics
 //            /capture     single JPEG
 //            /settings    GET current image settings (JSON), POST partial JSON to change them
+//                         (incl. the sensor crop: crop, crop_x/y/w/h, crop_scale, crop_edit – OV5640 only)
 //            /lock        POST {"lock": true|false}: freeze exposure, gain and white balance
 //            /reboot      POST
 //  Port 81 : /stream      MJPEG stream (multipart/x-mixed-replace) – read by the DartVision server
@@ -50,10 +51,29 @@ static Preferences prefs;
 static const uint16_t LOCK_REGS[11] = {0x3500, 0x3501, 0x3502, 0x350A, 0x350B,
                                        0x3400, 0x3401, 0x3402, 0x3403, 0x3404, 0x3405};
 
-struct FsName { framesize_t fs; const char *name; };
+// Sensor crop (OV5640): only the chosen part of the sensor is read out, scaled and JPEG-compressed, so the
+// WLAN carries the dartboard and not the wall around it. Coordinates are sensor pixels of the full 4:3
+// field (SENSOR_W x SENSOR_H) as seen in the (mirrored/flipped) image. Stored separately from CamSettings
+// so older saved settings stay valid.
+struct CropSettings {
+  uint32_t magic;
+  bool enabled;
+  int x, y, w, h;   // full-field sensor pixels; x, y multiples of 16, w multiple of 64, h multiple of 32
+  int scale;        // output size in percent of the crop: 100, 75 or 50 (50 = 2x2 binning)
+};
+
+static const uint32_t CROP_MAGIC = 0xDA7CC001;
+static const int SENSOR_W = 2560, SENSOR_H = 1920;
+static CropSettings crop;
+static bool crop_edit = false;            // preview of the whole sensor field (SVGA) while choosing a crop
+static uint32_t crop_edit_since = 0;
+static const uint32_t CROP_EDIT_TIMEOUT_MS = 5 * 60 * 1000;
+
+struct FsName { framesize_t fs; const char *name; int w, h; };
 static const FsName FRAMESIZES[] = {
-  {FRAMESIZE_VGA, "VGA"}, {FRAMESIZE_SVGA, "SVGA"}, {FRAMESIZE_XGA, "XGA"}, {FRAMESIZE_HD, "HD"},
-  {FRAMESIZE_SXGA, "SXGA"}, {FRAMESIZE_UXGA, "UXGA"}, {FRAMESIZE_FHD, "FHD"}, {FRAMESIZE_QXGA, "QXGA"},
+  {FRAMESIZE_VGA, "VGA", 640, 480}, {FRAMESIZE_SVGA, "SVGA", 800, 600}, {FRAMESIZE_XGA, "XGA", 1024, 768},
+  {FRAMESIZE_HD, "HD", 1280, 720}, {FRAMESIZE_SXGA, "SXGA", 1280, 1024}, {FRAMESIZE_UXGA, "UXGA", 1600, 1200},
+  {FRAMESIZE_FHD, "FHD", 1920, 1080}, {FRAMESIZE_QXGA, "QXGA", 2048, 1536},
 };
 
 static httpd_handle_t ctrl_httpd = nullptr;
@@ -85,13 +105,26 @@ static void defaultSettings() {
   cfg.aec_value = 300;
 }
 
+static void defaultCrop() {
+  memset(&crop, 0, sizeof(crop));
+  crop.magic = CROP_MAGIC;
+  crop.enabled = false;
+  crop.x = 0; crop.y = 0; crop.w = SENSOR_W; crop.h = SENSOR_H;
+  crop.scale = 50;
+}
+
 static void loadSettings() {
   prefs.begin("dartcam", false);
   size_t n = prefs.getBytes("cfg", &cfg, sizeof(cfg));
   if (n != sizeof(cfg) || cfg.magic != SETTINGS_MAGIC) defaultSettings();
+  n = prefs.getBytes("crop", &crop, sizeof(crop));
+  if (n != sizeof(crop) || crop.magic != CROP_MAGIC) defaultCrop();
 }
 
-static void saveSettings() { prefs.putBytes("cfg", &cfg, sizeof(cfg)); }
+static void saveSettings() {
+  prefs.putBytes("cfg", &cfg, sizeof(cfg));
+  prefs.putBytes("crop", &crop, sizeof(crop));
+}
 
 // ------------------------------------------------------------------------------ camera
 static bool isOV5640() {
@@ -121,11 +154,70 @@ static void applyLock(sensor_t *s, bool restoreSaved) {
   }
 }
 
+static int maxOutputPixels() { return max_framesize == FRAMESIZE_QXGA ? 2048 * 1536 : 1600 * 1200; }
+
+static bool cropActive() { return crop.enabled && !crop_edit && isOV5640(); }
+
+// Snap the crop to what the sensor/JPEG engine can do. The steps keep the aspect ratio exact for all
+// three scales (square pixels): w multiple of 64 and h multiple of 32 give outputs that are multiples
+// of 16 x 8 (JPEG blocks) at 100, 75 and 50 %.
+static void normalizeCrop() {
+  if (crop.scale != 100 && crop.scale != 75 && crop.scale != 50) crop.scale = 100;
+  crop.w = constrain((crop.w + 32) / 64 * 64, 256, SENSOR_W);
+  crop.h = constrain((crop.h + 16) / 32 * 32, 128, SENSOR_H);
+  crop.x = constrain(crop.x / 16 * 16, 0, SENSOR_W - crop.w);
+  crop.y = constrain(crop.y / 16 * 16, 0, SENSOR_H - crop.h);
+  // the frame buffers were allocated for the largest frame size: stay below it
+  while (crop.scale > 50 && (long)crop.w * crop.scale / 100 * ((long)crop.h * crop.scale / 100) > maxOutputPixels()) {
+    crop.scale = crop.scale == 100 ? 75 : 50;
+  }
+}
+
+// Size of the images the camera sends right now and the optical centre (image of the sensor centre)
+// in those pixels. The DartVision server needs the centre for the lens model when the crop is off-centre.
+static void outputGeometry(int &w, int &h, float &cx, float &cy) {
+  if (cropActive()) {
+    w = crop.w * crop.scale / 100;
+    h = crop.h * crop.scale / 100;
+    cx = (SENSOR_W / 2 - crop.x) * crop.scale / 100.0f;
+    cy = (SENSOR_H / 2 - crop.y) * crop.scale / 100.0f;
+    return;
+  }
+  int fs = crop_edit ? FRAMESIZE_SVGA : cfg.framesize;
+  w = 0; h = 0;
+  for (auto &f : FRAMESIZES) if (f.fs == fs) { w = f.w; h = f.h; }
+  cx = w / 2.0f;
+  cy = h / 2.0f;
+}
+
+// Window registers for the crop. The driver's full 4:3 mode reads the array window 0..2623 x 0..1951 and the
+// ISP drops a margin of 32/16 px (16/8 px when binning) on each side, so the ISP sees window - 2*offset.
+static void applyCrop(sensor_t *s) {
+  s->set_framesize(s, FRAMESIZE_UXGA);   // PLL/clock setup of the large JPEG modes, then override the window
+  int ow = crop.w * crop.scale / 100;
+  int oh = crop.h * crop.scale / 100;
+  bool binning = crop.scale == 50;
+  bool scale = crop.scale == 75;
+  // the crop is given in image coordinates; with mirror/flip the sensor reads the array the other way round
+  int x0 = cfg.hmirror ? SENSOR_W - crop.x - crop.w : crop.x;
+  int y0 = cfg.vflip ? SENSOR_H - crop.y - crop.h : crop.y;
+  int err;
+  if (binning) {
+    err = s->set_res_raw(s, x0, y0, x0 + crop.w + 63, y0 + crop.h + 31, 16, 8,
+                         ow > 920 ? 2644 : 2060, 984, ow, oh, false, true);
+  } else {
+    err = s->set_res_raw(s, x0, y0, x0 + crop.w + 63, y0 + crop.h + 31, 32, 16, 2844, 1968, ow, oh, scale, false);
+  }
+  if (err) Serial.printf("Ausschnitt setzen fehlgeschlagen (%d)\n", err);
+}
+
 static void applySettings(bool restoreLock) {
   sensor_t *s = esp_camera_sensor_get();
   if (!s) return;
   if (cfg.framesize > max_framesize) cfg.framesize = max_framesize;
-  s->set_framesize(s, (framesize_t)cfg.framesize);
+  if (crop_edit) s->set_framesize(s, FRAMESIZE_SVGA);
+  else if (cropActive()) applyCrop(s);
+  else s->set_framesize(s, (framesize_t)cfg.framesize);
   s->set_quality(s, cfg.quality);
   s->set_brightness(s, cfg.brightness);
   s->set_contrast(s, cfg.contrast);
@@ -180,6 +272,7 @@ static bool initCamera() {
     s->set_vflip(s, 1);   // OV3660 modules are mounted upside down on most boards
   }
   Serial.printf("Sensor PID 0x%04x, max %s\n", s->id.PID, framesizeName(max_framesize));
+  normalizeCrop();
   applySettings(true);
   return true;
 }
@@ -223,7 +316,7 @@ static bool jsonBool(const String &body, const char *key, bool &target) {
 
 static String settingsJson() {
   String j;
-  j.reserve(700);
+  j.reserve(1000);
   j += "{\"framesize\":\""; j += framesizeName(cfg.framesize);
   j += "\",\"quality\":"; j += cfg.quality;
   j += ",\"brightness\":"; j += cfg.brightness;
@@ -240,6 +333,24 @@ static String settingsJson() {
   j += ",\"hmirror\":"; j += cfg.hmirror ? "true" : "false";
   j += ",\"vflip\":"; j += cfg.vflip ? "true" : "false";
   j += ",\"locked\":"; j += cfg.locked ? "true" : "false";
+  int ow, oh;
+  float cx, cy;
+  outputGeometry(ow, oh, cx, cy);
+  j += ",\"crop_supported\":"; j += isOV5640() ? "true" : "false";
+  j += ",\"crop\":"; j += crop.enabled ? "true" : "false";
+  j += ",\"crop_edit\":"; j += crop_edit ? "true" : "false";
+  j += ",\"crop_x\":"; j += crop.x;
+  j += ",\"crop_y\":"; j += crop.y;
+  j += ",\"crop_w\":"; j += crop.w;
+  j += ",\"crop_h\":"; j += crop.h;
+  j += ",\"crop_scale\":"; j += crop.scale;
+  j += ",\"sensor_w\":"; j += SENSOR_W;
+  j += ",\"sensor_h\":"; j += SENSOR_H;
+  j += ",\"max_pixels\":"; j += maxOutputPixels();
+  j += ",\"out_w\":"; j += ow;
+  j += ",\"out_h\":"; j += oh;
+  j += ",\"center_x\":"; j += String(cx, 1);
+  j += ",\"center_y\":"; j += String(cy, 1);
   j += ",\"framesizes\":[";
   bool first = true;
   for (auto &f : FRAMESIZES) {
@@ -373,6 +484,18 @@ static esp_err_t settings_post_handler(httpd_req_t *req) {
   jsonBool(body, "awb", cfg.awb);
   jsonBool(body, "hmirror", cfg.hmirror);
   jsonBool(body, "vflip", cfg.vflip);
+  jsonBool(body, "crop", crop.enabled);
+  jsonInt(body, "crop_x", crop.x, 0, SENSOR_W);
+  jsonInt(body, "crop_y", crop.y, 0, SENSOR_H);
+  jsonInt(body, "crop_w", crop.w, 0, SENSOR_W);
+  jsonInt(body, "crop_h", crop.h, 0, SENSOR_H);
+  jsonInt(body, "crop_scale", crop.scale, 50, 100);
+  normalizeCrop();
+  bool edit = crop_edit;
+  if (jsonBool(body, "crop_edit", edit)) {
+    crop_edit = edit && isOV5640();
+    crop_edit_since = millis();
+  }
   applySettings(true);
   saveSettings();
   return sendJson(req, settingsJson());
@@ -399,17 +522,20 @@ static esp_err_t lock_handler(httpd_req_t *req) {
 
 static esp_err_t status_handler(httpd_req_t *req) {
   sensor_t *s = esp_camera_sensor_get();
-  char buf[640];
+  int ow, oh;
+  float cx, cy;
+  outputGeometry(ow, oh, cx, cy);
+  char buf[720];
   snprintf(buf, sizeof(buf),
            "{\"id\":\"%s\",\"hostname\":\"%s\",\"firmware\":\"%s\",\"board\":\"%s\",\"sensor_pid\":\"0x%04x\","
            "\"ip\":\"%s\",\"rssi\":%d,\"uptime_s\":%lu,\"free_heap\":%u,\"free_psram\":%u,"
-           "\"framesize\":\"%s\",\"stream_clients\":%d,\"stream_fps\":%.1f,\"stream_frames\":%lu,"
-           "\"fb_errors\":%lu,\"locked\":%s}",
+           "\"framesize\":\"%s\",\"output\":\"%dx%d\",\"crop\":%s,\"stream_clients\":%d,\"stream_fps\":%.1f,"
+           "\"stream_frames\":%lu,\"fb_errors\":%lu,\"locked\":%s}",
            CAMERA_ID, hostname.c_str(), FIRMWARE_VERSION, CAM_BOARD_NAME, s ? s->id.PID : 0,
            WiFi.localIP().toString().c_str(), WiFi.RSSI(), (unsigned long)(millis() / 1000),
-           (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), framesizeName(cfg.framesize),
-           stream_clients.load(), stream_fps, (unsigned long)stream_frames.load(), (unsigned long)fb_errors,
-           cfg.locked ? "true" : "false");
+           (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), framesizeName(cfg.framesize), ow, oh,
+           cropActive() ? "true" : "false", stream_clients.load(), stream_fps, (unsigned long)stream_frames.load(),
+           (unsigned long)fb_errors, cfg.locked ? "true" : "false");
   return sendJson(req, String(buf));
 }
 
@@ -531,6 +657,11 @@ void setup() {
 
 void loop() {
   ArduinoOTA.handle();
+  // the app normally ends the crop preview; if it was closed without that, go back after a few minutes
+  if (crop_edit && millis() - crop_edit_since > CROP_EDIT_TIMEOUT_MS) {
+    crop_edit = false;
+    applySettings(true);
+  }
   static uint32_t lastCheck = 0, offlineSince = 0;
   if (millis() - lastCheck > 5000) {
     lastCheck = millis();

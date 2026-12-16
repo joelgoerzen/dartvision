@@ -78,9 +78,11 @@ def point_line_distance(l: np.ndarray, p) -> float:
 # x_n = (u - cx) / f the lens maps them to x_d = x_n * (1 + k1 r^2 + k2 r^4). Barrel distortion of
 # typical wide angle OV5640 lenses has k1 < 0.
 
-def intrinsics(focal: float, image_size: tuple[int, int]) -> np.ndarray:
+def intrinsics(focal: float, image_size: tuple[int, int], principal=(0.5, 0.5)) -> np.ndarray:
+    """Pinhole camera matrix; `principal` is the optical centre as a fraction of the image size
+    (not the image centre when the camera sends an off-centre crop of its sensor)."""
     w, h = image_size
-    return np.array([[focal, 0.0, w / 2.0], [0.0, focal, h / 2.0], [0.0, 0.0, 1.0]])
+    return np.array([[focal, 0.0, principal[0] * w], [0.0, focal, principal[1] * h], [0.0, 0.0, 1.0]])
 
 
 def has_distortion(dist) -> bool:
@@ -222,15 +224,19 @@ def _pose_for_focal(H: np.ndarray, f: float, cx: float, cy: float) -> tuple[np.n
     return K, R, t, cost
 
 
-def pose_from_homography(H: np.ndarray, image_size: tuple[int, int], focal_hint: float | None = None) -> CameraPose:
+def pose_from_homography(H: np.ndarray, image_size: tuple[int, int], focal_hint: float | None = None,
+                         principal=(0.5, 0.5)) -> CameraPose:
     """Recover K, R, t from a board->image homography.
 
     The focal length is the one unknown intrinsic; it is found by a 1D search that makes the
     first two rotation columns orthonormal. If the view is too frontal for that to be well
-    conditioned, the hint (or a typical OV5640 value) is used instead.
+    conditioned, the hint (or a typical OV5640 value) is used instead. `principal` is the optical
+    centre as a fraction of the image size (0.5, 0.5 unless the camera sends an off-centre crop).
     """
     w, h = image_size
-    cx, cy = w / 2.0, h / 2.0
+    cx, cy = principal[0] * w, principal[1] * h
+    # focal search range and default are relative to the size of the whole sensor field, not of a crop
+    w = 2.0 * max(cx, w - cx)
     default_f = focal_hint or 0.85 * w
 
     fs = np.exp(np.linspace(math.log(0.25 * w), math.log(6.0 * w), 400))

@@ -112,3 +112,45 @@ def test_calibration_save_runs_auto_refinement(client):
     r = client.post("/api/calibration/sim-a/refine")
     assert r.status_code == 200 and r.json()["refine_result"]["accepted"]
     assert client.post("/api/calibration/nope/refine").status_code == 404
+
+
+def test_crop_preview_pauses_detection_and_flags_old_calibration(client):
+    import httpx
+
+    from app.cameras import CameraConfig, NetworkCamera
+
+    ctx = app.state.ctx
+    state = {"crop": False, "crop_edit": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json
+        if request.method == "POST":
+            state.update(json.loads(request.content))
+        crop = state["crop"] and not state["crop_edit"]
+        return httpx.Response(200, json={"crop_supported": True, "crop_x": 640, "crop_y": 320, "crop_w": 1280,
+                                         "crop_h": 1088, "crop_scale": 100, **state,
+                                         "out_w": 1280, "out_h": 1088 if crop else 720,
+                                         "center_x": 640.0, "center_y": 640.0 if crop else 360.0})
+
+    original = ctx.sources["sim-a"]
+    cam = NetworkCamera(CameraConfig(id="sim-a", name="A", url="http://cam"),
+                        httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    ctx.sources["sim-a"] = cam
+    try:
+        assert client.post("/api/cameras/sim-a/settings", json={"crop_edit": True}).status_code == 200
+        assert ctx.engine.paused
+        r = client.post("/api/cameras/sim-a/settings", json={"crop": True, "crop_x": 640, "crop_y": 320, "crop_w": 1280,
+                                                             "crop_h": 1088, "crop_scale": 100, "crop_edit": False})
+        assert r.status_code == 200 and r.json()["crop"] is True
+        assert not ctx.engine.paused
+        cams = {c["id"]: c for c in client.get("/api/cameras").json()}
+        assert "neu kalibrieren" in cams["sim-a"]["calibration_warning"]
+        assert cams["sim-a"]["crop"] == "640,320,1280x1088@100"
+        assert "neu kalibrieren" not in cams["sim-b"]["calibration_warning"]
+        # a user pause is not lifted by the crop dialog
+        client.post("/api/engine/pause", json={"on": True})
+        client.post("/api/cameras/sim-a/settings", json={"crop_edit": True})
+        client.post("/api/cameras/sim-a/settings", json={"crop_edit": False})
+        assert ctx.engine.paused
+    finally:
+        ctx.sources["sim-a"] = original

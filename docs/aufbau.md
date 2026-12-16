@@ -79,6 +79,12 @@ docker compose up -d --build        # → http://umbrel.local:8091
 1. **Kameras**: Kameras mit ihren IP-Adressen eintragen. Beide sollten nach wenigen Sekunden *online* sein.
 2. **Licht an**, kurz warten, dann bei jeder Kamera *Bildeinstellungen → Belichtung & Weißabgleich fixieren*.
    Ohne Fixierung regelt die Kamera nach jedem Wurf leicht nach, was falsche Bewegungen erzeugt.
+   **Bildausschnitt** (nur OV5640, Firmware ab 1.1.0): *Bildeinstellungen → Bildausschnitt → Einstellen* zeigt das ganze
+   Sensorbild. Den Rahmen um die Scheibe ziehen (etwas Rand lassen) und *Übernehmen*. Die Kamera liest dann nur diesen
+   Teil des Sensors aus und überträgt nur ihn. Das spart WLAN-Bandbreite, die du in eine bessere JPEG-Qualität
+   oder mehr Bilder pro Sekunde stecken kannst. *100 %* nutzt die volle Sensorschärfe, *50 %* halbiert die Bildgröße
+   (2×2-Binning, rauschärmer). Während der Auswahl pausiert die Erkennung. Danach die Kamera **neu kalibrieren**,
+   bis dahin zeigt der Tab *Kameras* einen Hinweis.
 3. **Kalibrieren**: Für jede Kamera die angezeigten Punkte antippen (Außenkante Doppelring an den Drähten 20|1, 6|10, 3|19, 11|14
    und gern 2–3 weitere). Beim Ziehen eines Punkts erscheint eine Lupe. Das grüne Gitter muss danach genau auf der Scheibe liegen.
    Werte unter 1,5 px mittlerer Abweichung sind gut.

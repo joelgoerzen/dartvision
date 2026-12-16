@@ -104,4 +104,5 @@ e.g. to try the app on Umbrel before the cameras arrive.
 | `GET /capture` | single JPEG |
 | `GET /status` | device, sensor, WLAN, stream statistics |
 | `GET /settings`, `POST /settings` | image settings as JSON (partial updates), stored in flash |
+| | sensor crop (OV5640): `crop`, `crop_x`, `crop_y`, `crop_w`, `crop_h` (pixels of the 2560×1920 field), `crop_scale` (100/75/50), `crop_edit` (temporary whole-field SVGA preview); read-only `out_w`, `out_h`, `center_x`, `center_y` (optical centre in the sent image) |
 | `POST /lock` `{"lock": true}` | freeze exposure, gain and white balance (OV5640: register level) |

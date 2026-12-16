@@ -60,6 +60,17 @@ class Frame:
     jpeg: bytes
 
 
+def crop_signature(settings: dict) -> str:
+    """Short text that changes whenever the sensor crop changes ("" = whole image)."""
+    if not settings.get("crop") or settings.get("crop_edit"):
+        return ""
+    keys = ("crop_x", "crop_y", "crop_w", "crop_h")
+    try:
+        return "{},{},{}x{}@{}".format(*(int(settings[k]) for k in keys), int(settings.get("crop_scale", 100)))
+    except (KeyError, TypeError, ValueError):
+        return ""
+
+
 def extract_jpegs(buf: bytearray) -> list[bytes]:
     """Pop all complete JPEG images from the front of a byte buffer (works with any multipart framing)."""
     out = []
@@ -111,6 +122,8 @@ class NetworkCamera(FrameSource):
         self._times: deque[float] = deque(maxlen=30)
         self._bytes: deque[tuple[float, int]] = deque(maxlen=60)
         self.reconnects = 0
+        self.optics: dict | None = None     # image geometry reported by the DartCam firmware (see update_optics)
+        self._optics_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -118,6 +131,8 @@ class NetworkCamera(FrameSource):
             self._task = asyncio.create_task(self._run(), name=f"camera-{self.id}")
 
     async def stop(self) -> None:
+        if self._optics_task and not self._optics_task.done():
+            self._optics_task.cancel()
         if self._task:
             self._task.cancel()
             try:
@@ -143,7 +158,38 @@ class NetworkCamera(FrameSource):
             await asyncio.sleep(backoff)
             backoff = min(backoff * 1.7, 8.0)
 
+    async def _refresh_optics(self) -> None:
+        try:
+            await self.get_settings()
+        except Exception:  # other MJPEG sources have no settings API: keep the defaults
+            pass
+
+    def update_optics(self, settings: dict) -> None:
+        """Remember the sensor crop and the optical centre from the firmware's /settings answer."""
+        if not isinstance(settings, dict) or "out_w" not in settings:
+            return
+        try:
+            w, h = int(settings["out_w"]), int(settings["out_h"])
+            cx, cy = float(settings.get("center_x", w / 2)), float(settings.get("center_y", h / 2))
+        except (TypeError, ValueError):
+            return
+        if w <= 0 or h <= 0:
+            return
+        self.optics = {"size": [w, h], "principal": [cx / w, cy / h],
+                       "crop": crop_signature(settings), "crop_edit": bool(settings.get("crop_edit"))}
+
+    @property
+    def principal(self) -> tuple[float, float]:
+        p = (self.optics or {}).get("principal") or (0.5, 0.5)
+        return float(p[0]), float(p[1])
+
+    @property
+    def crop(self) -> str:
+        return (self.optics or {}).get("crop", "")
+
     async def _read_stream(self) -> None:
+        if self._optics_task is None or self._optics_task.done():
+            self._optics_task = asyncio.create_task(self._refresh_optics())
         url = self.cfg.effective_stream_url
         timeout = httpx.Timeout(connect=4.0, read=5.0, write=4.0, pool=4.0)
         async with self.client.stream("GET", url, timeout=timeout) as resp:
@@ -223,18 +269,24 @@ class NetworkCamera(FrameSource):
             "resolution": [int(f.image.shape[1]), int(f.image.shape[0])] if f else None,
             "last_error": self.last_error,
             "reconnects": self.reconnects,
+            "crop": self.crop or None,
+            "crop_edit": bool((self.optics or {}).get("crop_edit")),
         }
 
     # ------------------------------------------------------------------ control API of the firmware
     async def get_settings(self) -> dict:
         r = await self.client.get(f"{self.cfg.control_url}/settings", timeout=4.0)
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+        self.update_optics(data)
+        return data
 
     async def set_settings(self, values: dict) -> dict:
         r = await self.client.post(f"{self.cfg.control_url}/settings", json=values, timeout=6.0)
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+        self.update_optics(data)
+        return data
 
     async def device_status(self) -> dict:
         r = await self.client.get(f"{self.cfg.control_url}/status", timeout=4.0)

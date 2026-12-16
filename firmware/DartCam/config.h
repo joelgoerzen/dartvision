@@ -39,4 +39,4 @@
 #define DEFAULT_MAX_FPS     12             // limit for the MJPEG stream (saves WLAN bandwidth)
 #define XCLK_FREQ_HZ        20000000
 
-#define FIRMWARE_VERSION    "1.0.0"
+#define FIRMWARE_VERSION    "1.1.0"

@@ -367,7 +367,7 @@ def calibrate_with_image(cal: CameraCalibration, image: np.ndarray | None,
     # undistorted homography and refine once more with it (the distortion is defined relative to it)
     from .geometry import pose_from_homography
 
-    pose2 = pose_from_homography(out.H, out.image_size)
+    pose2 = pose_from_homography(out.H, out.image_size, principal=out.principal)
     if pose2.focal_estimated and abs(pose2.focal / out.pose.focal - 1.0) > 0.02:
         try:
             cand = out.with_geometry(out.H, out.dist, focal=pose2.focal)

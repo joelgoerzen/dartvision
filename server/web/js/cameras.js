@@ -162,8 +162,14 @@ async function settingsDialog(cid) {
       ${s.locked ? `<span class="badge ok">fixiert</span>` : `<span class="badge warn">automatisch</span>`}
     </div>
     <div class="settings-list">
-      <div class="item"><div>Auflösung<div class="desc">HD (1280×720) ist ein guter Kompromiss aus Schärfe und Bildrate.</div></div>
-        <select data-k="framesize" style="width:auto">${sizes.map((f) => `<option ${f === s.framesize ? "selected" : ""}>${f}</option>`).join("")}</select></div>
+      <div class="item"><div>Auflösung<div class="desc">${s.crop
+        ? "Gilt nur ohne Bildausschnitt. Mit Ausschnitt bestimmt dieser die Bildgröße."
+        : "HD (1280×720) ist ein guter Kompromiss aus Schärfe und Bildrate."}</div></div>
+        <select data-k="framesize" style="width:auto" ${s.crop ? "disabled" : ""}>${sizes.map((f) => `<option ${f === s.framesize ? "selected" : ""}>${f}</option>`).join("")}</select></div>
+      ${s.crop_supported ? `<div class="item"><div>Bildausschnitt<div class="desc">${s.crop
+        ? `aktiv: ${s.out_w}×${s.out_h} px (${s.crop_scale} %). Nur dieser Teil des Sensors wird über das WLAN übertragen.`
+        : "aus: Es wird das ganze Bild übertragen. Mit einem Ausschnitt um die Scheibe sinkt die Datenmenge, und die Qualität kann steigen."}</div></div>
+        <button class="btn sm" data-crop>${s.crop ? "Ändern" : "Einstellen"}</button></div>` : ""}
       ${SWITCHES.map(([k, l]) => `<div class="item"><div>${l}</div><label class="switch"><input type="checkbox" data-k="${k}" ${s[k] ? "checked" : ""}><span></span></label></div>`).join("")}
       ${SLIDERS.map(([k, l, min, max]) => s[k] === undefined ? "" : `<div class="item" style="flex-wrap:wrap"><div style="flex:1 1 160px">${l} <span class="muted" data-out="${k}">${s[k]}</span></div>
         <input type="range" min="${min}" max="${max}" step="1" value="${s[k]}" data-k="${k}" style="flex:1 1 200px"></div>`).join("")}
@@ -184,10 +190,153 @@ async function settingsDialog(cid) {
         send(k, v);
       };
     });
+    const cropBtn = body.querySelector("[data-crop]");
+    if (cropBtn) cropBtn.onclick = () => { clearTimeout(timer); cropDialog(cid, s); };
     body.querySelector("[data-lock]").onclick = async (e) => {
       const on = e.target.dataset.lock === "1";
       const r = await guard(() => api(`/api/cameras/${encodeURIComponent(cid)}/lock`, { method: "POST", body: { on } }));
       if (r) { toast(on ? "Belichtung fixiert" : "Automatik aktiv"); close(); settingsDialog(cid); }
     };
   });
+}
+
+// --------------------------------------------------------------------------- sensor crop (OV5640)
+// The camera shows its whole sensor field (SVGA preview) while the frame is drawn; detection is paused by the
+// server meanwhile. Coordinates are fractions of the field; the firmware snaps them to its pixel grid.
+const CROP_SCALES = [[100, "100 % (volle Sensorschärfe)"], [75, "75 %"], [50, "50 % (halbe Größe, rauscharm)"]];
+const PREVIEW_SIZE = [800, 600];
+
+async function cropDialog(cid, s) {
+  const enc = encodeURIComponent(cid);
+  const SW = s.sensor_w || 2560, SH = s.sensor_h || 1920;
+  const before = (s.out_w || 0) * (s.out_h || 0);
+  let rect = s.crop ? { x: s.crop_x / SW, y: s.crop_y / SH, w: s.crop_w / SW, h: s.crop_h / SH }
+    : { x: 0.2, y: 0.15, w: 0.6, h: 0.7 };
+  let scale = s.crop ? s.crop_scale : 100;
+  const started = await guard(() => api(`/api/cameras/${enc}/settings`, { method: "POST", body: { crop_edit: true } }));
+  if (!started) return;
+
+  let done = false;
+  const finish = (body, okText) => {
+    if (done) return Promise.resolve(undefined);
+    done = true;
+    return guard(() => api(`/api/cameras/${enc}/settings`, { method: "POST", body: { ...body, crop_edit: false } }), okText);
+  };
+
+  const html = `
+    <p class="muted small" style="margin-top:0">Ziehe den Rahmen um die Dartscheibe und lass etwas Rand. Nur dieser Teil wird übertragen.
+      Während der Auswahl ist die Erkennung pausiert.</p>
+    <div class="crop-stage" data-stage>
+      <img data-img alt="Ganzes Sensorbild">
+      <div class="crop-wait" data-wait>Kamera schaltet auf das ganze Bild um …</div>
+      <div class="crop-rect" data-rect><span data-h="nw"></span><span data-h="ne"></span><span data-h="sw"></span><span data-h="se"></span></div>
+    </div>
+    <div class="settings-list" style="margin-top:12px">
+      <div class="item"><div>Auflösung im Ausschnitt<div class="desc" data-info></div></div>
+        <select data-scale style="width:auto">${CROP_SCALES.map(([v, l]) => `<option value="${v}" ${v === scale ? "selected" : ""}>${l}</option>`).join("")}</select></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn ghost" data-off ${s.crop ? "" : "disabled"}>Ganzes Bild</button>
+      <span style="flex:1"></span>
+      <button class="btn ghost" data-cancel>Abbrechen</button>
+      <button class="btn primary" data-apply>Übernehmen</button>
+    </div>
+    <p class="muted small">Nach dem Übernehmen die Kamera neu kalibrieren, weil sich alle Bildpunkte verschieben.</p>`;
+
+  const dlg = openModal("Bildausschnitt", html, (body, close) => {
+    const stage = body.querySelector("[data-stage]");
+    const box = body.querySelector("[data-rect]");
+    const img = body.querySelector("[data-img]");
+    const info = body.querySelector("[data-info]");
+    const MINW = 256 / SW, MINH = 128 / SH;
+    const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+
+    const outSize = () => {
+      const cw = clamp(Math.round((rect.w * SW) / 64) * 64, 256, SW);
+      const ch = clamp(Math.round((rect.h * SH) / 32) * 32, 128, SH);
+      let sc = scale;
+      while (sc > 50 && s.max_pixels && (cw * sc / 100) * (ch * sc / 100) > s.max_pixels) sc = sc === 100 ? 75 : 50;
+      return { w: cw * sc / 100, h: ch * sc / 100, sc };
+    };
+    const draw = () => {
+      Object.assign(box.style, { left: `${rect.x * 100}%`, top: `${rect.y * 100}%`, width: `${rect.w * 100}%`, height: `${rect.h * 100}%` });
+      const o = outSize();
+      const share = before ? Math.round((o.w * o.h * 100) / before) : null;
+      info.textContent = `Ergebnis ${o.w}×${o.h} px` + (o.sc !== scale ? ` (für den Bildspeicher auf ${o.sc} % verkleinert)` : "")
+        + (share !== null ? ` · ${share} % der Pixel von bisher (${s.out_w}×${s.out_h})` : "");
+    };
+
+    const pos = (e) => {
+      const r = stage.getBoundingClientRect();
+      return { x: clamp((e.clientX - r.left) / r.width, 0, 1), y: clamp((e.clientY - r.top) / r.height, 0, 1) };
+    };
+    let drag = null;
+    stage.onpointerdown = (e) => {
+      const p = pos(e);
+      const h = e.target.dataset?.h;
+      if (h) drag = { mode: h, start: p, r: { ...rect } };
+      else if (e.target === box) drag = { mode: "move", start: p, r: { ...rect } };
+      else drag = { mode: "se", start: p, r: { x: p.x, y: p.y, w: 0, h: 0 } };
+      stage.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    };
+    stage.onpointermove = (e) => {
+      if (!drag) return;
+      const p = pos(e);
+      const dx = p.x - drag.start.x, dy = p.y - drag.start.y;
+      const r = drag.r;
+      if (drag.mode === "move") {
+        rect = { ...r, x: clamp(r.x + dx, 0, 1 - r.w), y: clamp(r.y + dy, 0, 1 - r.h) };
+      } else {
+        let x1 = r.x, y1 = r.y, x2 = r.x + r.w, y2 = r.y + r.h;
+        const west = drag.mode.includes("w"), north = drag.mode.includes("n");
+        if (west) x1 = clamp(x1 + dx, 0, x2 - MINW); else x2 = clamp(x2 + dx, x1 + MINW, 1);
+        if (north) y1 = clamp(y1 + dy, 0, y2 - MINH); else y2 = clamp(y2 + dy, y1 + MINH, 1);
+        if (x2 > 1) { x1 -= x2 - 1; x2 = 1; }
+        if (y2 > 1) { y1 -= y2 - 1; y2 = 1; }
+        rect = { x: Math.max(x1, 0), y: Math.max(y1, 0), w: x2 - Math.max(x1, 0), h: y2 - Math.max(y1, 0) };
+      }
+      draw();
+    };
+    stage.onpointerup = stage.onpointercancel = () => { drag = null; };
+
+    body.querySelector("[data-scale]").onchange = (e) => { scale = Number(e.target.value); draw(); };
+    body.querySelector("[data-cancel]").onclick = () => close();
+    body.querySelector("[data-off]").onclick = async () => {
+      if (await finish({ crop: false }, "Ausschnitt aus: Es wird wieder das ganze Bild übertragen")) close();
+      else done = false;
+    };
+    body.querySelector("[data-apply]").onclick = async () => {
+      const r = await finish({
+        crop: true, crop_scale: scale,
+        crop_x: Math.round(rect.x * SW), crop_y: Math.round(rect.y * SH),
+        crop_w: Math.round(rect.w * SW), crop_h: Math.round(rect.h * SH),
+      }, "Ausschnitt übernommen. Bitte die Kamera neu kalibrieren.");
+      if (r) close();
+      else done = false;   // camera did not answer: stay in the dialog
+    };
+    draw();
+
+    // show the live picture once the camera sends the whole-field preview
+    (async () => {
+      for (let i = 0; i < 40 && !done; i++) {
+        const cams = await api("/api/cameras").catch(() => null);
+        const c = cams?.find((x) => x.id === cid);
+        if (c?.resolution && c.resolution[0] === PREVIEW_SIZE[0] && c.resolution[1] === PREVIEW_SIZE[1]) {
+          await new Promise((res) => setTimeout(res, 300));
+          if (done) return;
+          img.src = `api/cameras/${enc}/live?width=${PREVIEW_SIZE[0]}&fps=5`;
+          body.querySelector("[data-wait]").hidden = true;
+          return;
+        }
+        await new Promise((res) => setTimeout(res, 500));
+      }
+      if (!done) body.querySelector("[data-wait]").textContent = "Kein Vorschaubild von der Kamera. Abbrechen und erneut versuchen.";
+    })();
+  });
+  dlg.addEventListener("close", () => {
+    const img = dlg.querySelector("[data-img]");
+    if (img) img.src = "";
+    finish({}, null);
+  }, { once: true });
 }

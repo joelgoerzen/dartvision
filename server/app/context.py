@@ -255,6 +255,10 @@ class AppContext:
         st = src.status() if src else {"id": cfg.id, "connected": False}
         cal = self.engine.calibrations.get(cfg.id)
         eng = self.engine.status_dict()["cameras"].get(cfg.id, {}) if cfg.id in self.engine.cams else {}
+        warning = eng.get("calibration_warning", "")
+        optics = getattr(src, "optics", None)
+        if cal is not None and optics and not optics.get("crop_edit") and optics.get("crop", "") != cal.crop:
+            warning = "Der Bildausschnitt der Kamera wurde seit der Kalibrierung geändert: bitte neu kalibrieren."
         return {**cfg.to_dict(), **st, "name": cfg.name, "calibrated": cal is not None,
                 "calibration_rms_px": round(cal.rms_px, 2) if cal else None,
                 "auto_refined": bool(cal and cal.refine and cal.refine.get("accepted")),
@@ -262,7 +266,7 @@ class AppContext:
                 "distortion_k1": round(cal.dist[0], 4) if cal else None,
                 "tracking": cal.tracking if cal else None,
                 "health": eng.get("health") or {},
-                "calibration_warning": eng.get("calibration_warning", "")}
+                "calibration_warning": warning}
 
     async def broadcast(self, msg: dict) -> None:
         if not self.clients:

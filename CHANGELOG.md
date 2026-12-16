@@ -1,5 +1,14 @@
 # Changelog
 
+## Unveröffentlicht
+
+### Neu
+- **Bildausschnitt im Sensor** (Firmware 1.1.0, OV5640): In *Kameras → Bildeinstellungen → Bildausschnitt* einen Rahmen um
+  die Scheibe ziehen. Die Kamera liest nur diesen Teil des Sensors aus und überträgt nur ihn (wahlweise mit 100, 75
+  oder 50 % Auflösung). Das spart WLAN-Bandbreite für höhere Qualität. Während der Auswahl pausiert die Erkennung.
+  Der Server berücksichtigt die verschobene Bildmitte im Linsenmodell und weist auf eine nötige Neukalibrierung hin,
+  wenn sich der Ausschnitt seit der Kalibrierung geändert hat.
+
 ## 0.2.0 – Kameraerkennung auf dem nächsten Level
 
 ### Neu

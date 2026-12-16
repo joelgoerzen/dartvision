@@ -324,9 +324,31 @@ async def cam_settings(cid: str):
     return await _cam_call(_network_cam(cid).get_settings())
 
 
+_crop_pauses: set[str] = set()     # cameras whose crop preview paused the detection
+
+
 @app.post("/api/cameras/{cid}/settings")
 async def cam_set_settings(cid: str, values: dict):
-    return await _cam_call(_network_cam(cid).set_settings(values))
+    cam = _network_cam(cid)
+    pausing = values.get("crop_edit") is True and cid not in _crop_pauses and not ctx.engine.paused
+    if pausing:
+        # the preview shows the whole sensor field: no detection and no drift tracking on it
+        ctx.engine.set_paused(True)
+        _crop_pauses.add(cid)
+    ok = False
+    try:
+        result = await _cam_call(cam.set_settings(values))
+        ok = True
+    finally:
+        ending = "crop_edit" in values and values["crop_edit"] is not True
+        if cid in _crop_pauses and (ending or (pausing and not ok)):
+            _crop_pauses.discard(cid)
+            if not _crop_pauses:
+                ctx.engine.set_paused(False)
+    if "crop_edit" in values or any(k.startswith("crop") for k in values):
+        ctx.engine.request_reference("camera")
+        await ctx.push_state()
+    return result
 
 
 @app.post("/api/cameras/{cid}/lock")
@@ -353,10 +375,18 @@ async def get_calibrations():
     return {cid: c.to_dict() for cid, c in ctx.calibrations().items()}
 
 
+def _optics(cid: str) -> dict:
+    """Optical centre and sensor crop of a camera, stored with its calibration."""
+    src = ctx.sources.get(cid)
+    if not isinstance(src, NetworkCamera):
+        return {}
+    return {"principal": src.principal, "crop": src.crop}
+
+
 @app.post("/api/calibration/{cid}/preview")
 async def cal_preview(cid: str, body: CalibrationIn):
     try:
-        cal = CameraCalibration.from_points(cid, body.image_size, body.points, ctx.spec)
+        cal = CameraCalibration.from_points(cid, body.image_size, body.points, ctx.spec, **_optics(cid))
     except CalibrationError as e:
         raise HTTPException(400, str(e))
     return cal.to_dict()
@@ -367,7 +397,7 @@ async def cal_save(cid: str, body: CalibrationIn):
     if not CAM_ID_RE.match(cid):
         raise HTTPException(400, "Ungültige Kamera-ID")
     try:
-        cal = CameraCalibration.from_points(cid, body.image_size, body.points, ctx.spec)
+        cal = CameraCalibration.from_points(cid, body.image_size, body.points, ctx.spec, **_optics(cid))
     except CalibrationError as e:
         raise HTTPException(400, str(e))
     refine = None

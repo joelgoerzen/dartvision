@@ -19,6 +19,43 @@ def test_pose_recovered_from_homography(angle, height):
     assert np.allclose(rec.center, pose.center, atol=0.5)
 
 
+def _cropped(pose, x0, y0, scale=1.0):
+    """The same camera when it sends only a (scaled) crop of its sensor starting at (x0, y0)."""
+    from app.geometry import CameraPose
+    S = np.array([[scale, 0, -x0 * scale], [0, scale, -y0 * scale], [0, 0, 1.0]])
+    return CameraPose(K=S @ pose.K, R=pose.R, t=pose.t, focal_estimated=False)
+
+
+@pytest.mark.parametrize("angle", [-45, -135, 200])
+def test_pose_recovered_from_off_centre_crop(angle):
+    full = ring_camera(angle, image_size=(2560, 1920))
+    crop = _cropped(full, 900, 300, scale=0.75)          # the crop does not contain the optical centre
+    size = (960, 816)
+    principal = (crop.K[0, 2] / size[0], crop.K[1, 2] / size[1])
+    rec = pose_from_homography(homography_of(crop), size, principal=principal)
+    assert rec.focal_estimated
+    assert rec.focal == pytest.approx(crop.focal, rel=1e-3)
+    assert np.allclose(rec.center, full.center, atol=0.5)
+    # assuming the image centre instead puts the camera somewhere else
+    wrong = pose_from_homography(homography_of(crop), size)
+    assert np.linalg.norm(wrong.center - full.center) > 5.0
+
+
+def test_calibration_keeps_principal_and_crop():
+    full = ring_camera(-45, image_size=(2560, 1920))
+    crop = _cropped(full, 600, 200, scale=0.5)
+    size = (800, 600)
+    clicks = ground_truth_calibration(crop)
+    principal = (crop.K[0, 2] / size[0], crop.K[1, 2] / size[1])
+    cal = CameraCalibration.from_points("a", size, clicks, principal=principal, crop="600,200,1600x1200@50")
+    assert np.allclose(cal.pose.center, full.center, atol=1.0)
+    again = CameraCalibration.from_dict(cal.to_dict())
+    assert again.principal == pytest.approx(principal) and again.crop == "600,200,1600x1200@50"
+    moved = again.with_geometry(again.H, (-0.1, 0.0))
+    assert moved.principal == pytest.approx(principal) and moved.crop == again.crop
+    assert moved.K_for()[0, 2] == pytest.approx(principal[0] * size[0])
+
+
 def test_board_line_passes_through_impact_point():
     pose = ring_camera(-45)
     H = homography_of(pose)
