@@ -25,14 +25,19 @@ from .board import DEFAULT_SPEC, BoardSpec
 from .calibration import CameraCalibration
 from .cameras import Frame, FrameSource
 from .detector import (DetectionParams, DartObservation, annotate, average_frames, change_mask, classify_change,
-                       find_dart, motion_score, planar_shadow_pixels, remove_pixels, shadow_view,
+                       motion_score, planar_shadow_pixels, remove_pixels, shadow_view,
                        split_new_and_removed)
 from .locate import locate
+from .match import View, match_dart
+from .register import Reference
 
 log = logging.getLogger("dartvision.engine")
 
 SMALL_WIDTH = 320
 TICK_S = 0.04
+# A WLAN stream can lag behind the other one: when only some cameras see a change, look again before deciding.
+LATE_CAMERA_RETRIES = 3
+LATE_CAMERA_WAIT_S = 0.35
 
 
 @dataclass
@@ -49,6 +54,20 @@ class CamState:
     corrections: int = 0                             # automatic calibration corrections since start
     baseline_id: str = ""                            # ids of the stills above (for recordings / replay)
     empty_id: str = ""
+    reference: Reference | None = None               # empty_ref prepared for the alignment
+    baseline_aligned: tuple[np.ndarray, np.ndarray] | None = None   # (baseline, the same in the empty_ref grid)
+
+    def aligned(self, img: np.ndarray, calib: CameraCalibration) -> tuple[np.ndarray, np.ndarray, dict]:
+        """Baseline and current still, both moved onto the empty-board reference."""
+        if self.empty_ref is None or self.empty_ref.shape != img.shape:
+            return self.baseline, img, {}
+        if self.reference is None or self.reference.image is not self.empty_ref or self.reference.calib is not calib:
+            self.reference = Reference(self.empty_ref, calib)
+            self.baseline_aligned = None
+        if self.baseline_aligned is None or self.baseline_aligned[0] is not self.baseline:
+            self.baseline_aligned = (self.baseline, self.reference.align(self.baseline).image)
+        al = self.reference.align(img)
+        return self.baseline_aligned[1], al.image, {"shift_px": round(al.shift_px, 2), "aligned": al.ok}
 
 
 @dataclass
@@ -297,7 +316,15 @@ class DetectionEngine:
             self.status.last_event = "reference"
             await self._emit({"type": "reference"})
             return
-        record = await asyncio.to_thread(self._analyse_sync, stills)
+        record = None
+        for _ in range(LATE_CAMERA_RETRIES):
+            record = await asyncio.to_thread(self._analyse_sync, stills, None, True)
+            if record is not None:
+                break
+            await asyncio.sleep(LATE_CAMERA_WAIT_S)
+            stills = await self._grab_still(cids) or stills
+        if record is None:
+            record = await asyncio.to_thread(self._analyse_sync, stills)
         self.status.analyses += 1
         self.status.last_analysis_ms = (time.perf_counter() - t0) * 1000
         record.analysis_ms = self.status.last_analysis_ms
@@ -388,7 +415,9 @@ class DetectionEngine:
         return {"shift_px": new.tracking["shift_px"], "max_shift_px": new.tracking["max_shift_px"],
                 "calibration": new.to_dict()}
 
-    def _analyse_sync(self, stills: dict[str, np.ndarray], ids: dict[str, str] | None = None) -> AnalysisRecord:
+    def _analyse_sync(self, stills: dict[str, np.ndarray], ids: dict[str, str] | None = None,
+                      all_cameras: bool = False) -> AnalysisRecord | None:
+        """all_cameras: return None (and change nothing) if only some of the cameras see a change."""
         p = self.params
         rec = AnalysisRecord(id=time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4], ts=time.time(), kind="none")
         ids = ids or {cid: f"{rec.id}_{cid}" for cid in stills}
@@ -413,9 +442,12 @@ class DetectionEngine:
                 st.empty_ref = img
                 st.baseline_id = st.empty_id = ids[cid]
                 continue
-            cm_base = change_mask(st.baseline, img, roi, p)
+            base, moved = st.baseline, {}
+            if p.align_frames:
+                base, img, moved = st.aligned(img, calib)
+            cm_base = change_mask(base, img, roi, p)
             cm_empty = change_mask(st.empty_ref, img, roi, p) if st.empty_ref is not None else cm_base
-            info = {"changed": round(cm_base.fraction, 5), "vs_empty": round(cm_empty.fraction, 5),
+            info = {**moved, "changed": round(cm_base.fraction, 5), "vs_empty": round(cm_empty.fraction, 5),
                     "class": classify_change(cm_base, img.shape, p)}
             rec.cam_info[cid] = info
             if cm_empty.fraction < p.empty_fraction:
@@ -425,12 +457,16 @@ class DetectionEngine:
                 continue
             change_votes += 1
             new, removed = split_new_and_removed(cm_base, cm_empty)
-            pending[cid] = {"img": img, "calib": calib, "size": size, "roi": roi, "cm_base": cm_base,
-                            "new": new, "removed": removed, "info": info}
+            pending[cid] = {"img": img, "base": base, "calib": calib, "size": size, "roi": roi, "cm_base": cm_base,
+                            "new": new, "removed": removed, "info": info,
+                            "old": (cm_empty.mask > 0) & (cm_base.mask == 0)}
+
+        if all_cameras and pending and len(pending) < len(rec.cam_info):
+            return None
 
         # shadows of the new dart: on the board surface, so they line up between the cameras
         if p.shadow_suppression and len(pending) >= 2:
-            views = {cid: shadow_view(cid, d["calib"], self.cams[cid].baseline, d["img"], d["cm_base"], d["roi"],
+            views = {cid: shadow_view(cid, d["calib"], d["base"], d["img"], d["cm_base"], d["roi"],
                                       p.normalize_light) for cid, d in pending.items()}
             for cid, d in pending.items():
                 drop = planar_shadow_pixels(views[cid], [v for k, v in views.items() if k != cid])
@@ -439,9 +475,13 @@ class DetectionEngine:
                     d["info"]["shadow_px"] = int(np.count_nonzero(drop))
                     d["new"] = remove_pixels(d["new"], drop)
 
+        limit = {cid: p.max_dart_area * d["size"][0] * d["size"][1] for cid, d in pending.items()}
+        found = {o.cam_id: o for o in match_dart([
+            View(cid, d["calib"], d["new"].mask, d["old"]) for cid, d in pending.items()
+            if 12 <= np.count_nonzero(d["new"].mask) <= limit[cid]])}
         for cid, d in pending.items():
             new, removed, info, calib, img = d["new"], d["removed"], d["info"], d["calib"], d["img"]
-            obs = find_dart(new, calib, p, cid)
+            obs = found.get(cid)
             info["new_px"] = int(np.count_nonzero(new.mask))
             info["removed_px"] = int(np.count_nonzero(removed.mask))
             if obs is not None:

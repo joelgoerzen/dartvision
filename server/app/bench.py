@@ -32,6 +32,11 @@ class Condition:
     brightness_jitter: float = 0.0              # +- relative exposure change between frames
     gradient_jitter: float = 0.0                # +- left/right illumination slope between frames
     bump_deg: float = 0.0                       # cameras knocked by this much after calibration
+    exposure: float = 1.0                       # overall brightness of the picture
+    shake_deg: float = 0.0                      # every hit leaves the cameras rotated by about this much
+    nudge_deg: float = 0.0                      # every hit tilts the darts already on the board a little
+    group_mm: float = 0.0                       # rounds aimed at one spot with this spread (darts hide each other)
+    dark_darts: bool = False                    # black barrel, shaft and flight
     cameras: dict[str, float] = field(default_factory=lambda: {"a": -45.0, "b": -135.0})
 
 
@@ -46,6 +51,12 @@ CONDITIONS: dict[str, Condition] = {c.name: c for c in [
     Condition("kamera-verschoben", bump_deg=0.6),
     Condition("alles", dist=(-0.28, 0.06), noise=3.0, blur=0.8, jpeg=75, light=(0.0, 230.0, 160.0),
               brightness_jitter=0.08, gradient_jitter=0.05, bump_deg=0.4),
+    Condition("wackeln", dist=(-0.2, 0.04), noise=3.0, blur=0.8, jpeg=75, shake_deg=0.1),
+    Condition("dunkel", dist=(-0.2, 0.04), noise=5.0, blur=0.8, jpeg=75, exposure=0.45),
+    Condition("alltag", dist=(-0.2, 0.04), noise=4.0, blur=1.2, jpeg=75, light=(60.0, 300.0, 600.0), exposure=0.6,
+              brightness_jitter=0.05, shake_deg=0.12, nudge_deg=1.5, group_mm=45.0),
+    Condition("alltag-dunkel", dist=(-0.2, 0.04), noise=5.0, blur=1.2, jpeg=75, light=(60.0, 300.0, 600.0),
+              exposure=0.4, brightness_jitter=0.05, shake_deg=0.12, nudge_deg=1.5, group_mm=45.0, dark_darts=True),
 ]}
 
 
@@ -56,6 +67,7 @@ class BenchResult:
     missing: int
     wrong: list[tuple]
     errors_mm: list[float]
+    takeouts: int = 0            # rounds after which the empty board was recognised
 
     @property
     def median_mm(self) -> float:
@@ -123,17 +135,19 @@ def run(cond: Condition, rounds: int = 12, seed: int = 42, params: DetectionPara
     img_rng = np.random.default_rng(seed)
     rnd = random.Random(seed)
 
-    def shoot(poses, scene: Scene) -> dict[str, np.ndarray]:
+    def shoot(poses, scene: Scene, shake: bool = True) -> dict[str, np.ndarray]:
         out = {}
         for cid, pose in poses.items():
+            if cond.shake_deg and shake:
+                pose = bumped(pose, *(img_rng.normal(0, cond.shake_deg) for _ in range(2)))
             sc = replace(scene, darts=list(scene.darts), light=cond.light,
-                         brightness=1.0 + rnd.uniform(-cond.brightness_jitter, cond.brightness_jitter),
+                         brightness=cond.exposure + cond.exposure * rnd.uniform(-cond.brightness_jitter, cond.brightness_jitter),
                          gradient=rnd.uniform(-cond.gradient_jitter, cond.gradient_jitter))
             out[cid] = render(pose, sc, SIZE, noise_sigma=cond.noise, rng=img_rng, dist=cond.dist,
                               blur_sigma=cond.blur, jpeg_quality=cond.jpeg)
         return out
 
-    calib_frames = shoot(true_poses, Scene())
+    calib_frames = shoot(true_poses, Scene(), shake=False)
     cals = make_calibrations(cond, true_poses, seed=seed, refine_images=calib_frames, autocal=autocal)
 
     async def _noop(_ev):
@@ -155,15 +169,24 @@ def run(cond: Condition, rounds: int = 12, seed: int = 42, params: DetectionPara
                                 "stills": stills, "ids": ids, "calibrations": dict(engine.calibrations),
                                 "darts_before": engine.status.darts_on_board, "tracking": tracked})
 
-    errors, wrong, missing, total = [], [], 0, 0
+    errors, wrong, missing, total, takeouts = [], [], 0, 0, 0
     for r in range(rounds):
         board = Scene()
         reference(shoot(live_poses, board))
+        aim = (rnd.uniform(-90, 90), rnd.uniform(-90, 90)) if cond.group_mm else None
         for _ in range(3):
             rad = 170 * np.sqrt(rnd.random())
             ang = rnd.uniform(0, 2 * np.pi)
-            d = SimDart.random(rad * np.cos(ang), rad * np.sin(ang), rnd)
-            board = Scene(darts=board.darts + [d])
+            x, y = rad * np.cos(ang), rad * np.sin(ang)
+            if aim:
+                x, y = (a + rnd.gauss(0, cond.group_mm) for a in aim)
+            d = SimDart.random(x, y, rnd)
+            if cond.dark_darts:
+                d = replace(d, flight_color=(35, 32, 30), dark=True)
+            before = board.darts
+            if cond.nudge_deg:
+                before = [replace(o, tilt_deg=max(0.0, o.tilt_deg + rnd.gauss(0, cond.nudge_deg))) for o in before]
+            board = Scene(darts=before + [d])
             stills = shoot(live_poses, board)
             rec = engine._analyse_sync(stills)
             total += 1
@@ -187,5 +210,7 @@ def run(cond: Condition, rounds: int = 12, seed: int = 42, params: DetectionPara
                     print("  wrong", rec.id, truth.label, rec.located["hit"]["label"], round(err, 1),
                           f"dart=({d.x:.1f},{d.y:.1f}) tilt={d.tilt_deg:.0f}/{d.tilt_dir_deg:.0f}",
                           rec.located["per_cam"], {k: v.get("shadow_px") for k, v in rec.cam_info.items()})
+        rec = engine._analyse_sync(shoot(live_poses, Scene()))
+        takeouts += rec.kind == "takeout"
         engine.status.darts_on_board = 0
-    return BenchResult(cond.name, total, missing, wrong, errors)
+    return BenchResult(cond.name, total, missing, wrong, errors, takeouts)

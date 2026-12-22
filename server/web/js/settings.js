@@ -12,13 +12,12 @@ const DETECTION = [
   ["min_diff", "Mindest-Bildunterschied", "Pixel-Helligkeitsdifferenz, ab der eine Änderung zählt. Höher = unempfindlicher gegen Rauschen.", 1],
   ["noise_factor", "Rauschfaktor", "Schwelle = Rauschfaktor × typisches Bildrauschen (wenn größer als Mindestwert).", 0.5],
   ["motion_fraction", "Bewegungsschwelle", "Anteil der Bildfläche, der sich ändern muss, damit Bewegung erkannt wird.", 0.0005],
-  ["min_dart_length", "Min. Dartlänge", "Relativ zur Bilddiagonale.", 0.005],
-  ["min_elongation", "Min. Schlankheit", "Länge/Breite des Objekts – Darts sind lang und dünn.", 0.1],
-  ["min_axis_alignment", "Ausrichtung zur Board-Normalen", "0–1: wie gut die Objektachse zur Richtung 'aus dem Board heraus' passen muss.", 0.05],
   ["empty_fraction", "Leeres-Board-Toleranz", "Unterschied zum Referenzbild, unter dem das Board als leer gilt.", 0.0005],
+  ["edge_tolerance", "Kanten-Toleranz (px)", "So weit dürfen Drähte und Feldkanten nach dem Ausrichten noch verschoben sein, ohne als Änderung zu zählen.", 0.1],
   ["max_dart_area", "Max. Dartfläche", "Größere Änderungen gelten als Person/Hand.", 0.005],
 ];
 const DETECTION_SWITCHES = [
+  ["align_frames", "Verwackeln ausgleichen", "Richtet jedes Bild am leeren Board aus. Jeder Treffer verschiebt Board oder Kamera ein wenig."],
   ["normalize_light", "Lichtausgleich", "Gleicht Helligkeits- und Belichtungsänderungen zwischen zwei Bildern aus."],
   ["shadow_suppression", "Schatten ignorieren", "Erkennt Schatten der Darts auf dem Board (gleiche Stelle in allen Kameras) und blendet sie aus."],
   ["auto_tracking", "Kameras automatisch nachführen", "Prüft bei leerem Board die Lage der Board-Kanten und korrigiert kleine Kamerabewegungen."],

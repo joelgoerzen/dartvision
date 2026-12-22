@@ -1,5 +1,21 @@
 # Changelog
 
+## Unveröffentlicht
+
+### Behoben
+- **Verwackeln**: Jeder Treffer verschiebt Board oder Kamera um ein bis zwei Pixel. Dadurch galten alle Drähte und Feldkanten als
+  „Änderung“, und der Dart ging darin unter. Jedes Bild wird jetzt zuerst am leeren Board ausgerichtet.
+- **Wenig Licht**: Die Schwellen für Änderung und Bewegung waren feste Helligkeitswerte. Sie richten sich jetzt nach der Belichtung.
+- **WLAN-Verzögerung**: Sieht erst eine Kamera den Dart, wartet die Analyse kurz auf die andere. Vorher wurde ein Dart zu zweien.
+
+### Geändert
+- **Neue Dartsuche** (`match.py`): Statt des größten Flecks im Bild wird ein 3D-Dartmodell gesucht, das in allen Kameras zugleich
+  passt. Zerfallene Darts (dunkler Barrel vor dunklem Hintergrund), angestoßene Nachbardarts, Schatten und Verdeckung führen
+  nicht mehr zu Positionen weit neben dem Board. Die Einstellungen *Min. Dartlänge*, *Min. Schlankheit* und *Ausrichtung zur
+  Board-Normalen* entfallen; neu sind *Verwackeln ausgleichen* und *Kanten-Toleranz*.
+- **Testaufnahme ohne Bestätigen**: starten, rund 20 Darts werfen, exportieren. Bestätigen und Korrigieren ist optional.
+- Benchmark mit Alltagsbedingungen (`wackeln`, `dunkel`, `alltag`, `alltag-dunkel`), rechnet mehrere Bedingungen gleichzeitig.
+
 ## 0.2.0 – Kameraerkennung auf dem nächsten Level
 
 ### Neu

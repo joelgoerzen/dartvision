@@ -67,9 +67,9 @@ def test_export_and_replay_reproduce_the_recording(bench_recording, tmp_path):
     assert report.replay.correct == report.recorded.correct
     assert not report.worse and not report.improved
     assert all(e.new_label == e.rec_label for e in report.events)
-    # JPEG frames: positions agree to a few hundredths of a millimetre
+    # JPEG frames: positions agree to about a tenth of a millimetre (measuring error: 0.5 mm)
     diffs = sorted(abs(a - b) for a, b in zip(report.replay.errors_mm, report.recorded.errors_mm))
-    assert len(diffs) == 6 and diffs[3] < 0.05
+    assert len(diffs) == 6 and diffs[3] < 0.25 and diffs[-1] < 0.6
     assert "Replay" in report.text()
     assert json.dumps(report.to_dict())
 

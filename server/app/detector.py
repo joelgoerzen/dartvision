@@ -1,4 +1,4 @@
-"""Image analysis: what changed between two still frames, and where is the new dart in it."""
+"""Image analysis: what changed between two still frames (match.py finds the dart in it)."""
 
 from __future__ import annotations
 
@@ -9,21 +9,15 @@ import cv2
 import numpy as np
 
 from .calibration import CameraCalibration
-from .geometry import line_from_point_dir, z_direction_in_image
 
 
 @dataclass
 class DetectionParams:
     blur_sigma: float = 1.0            # pre-blur before differencing
-    min_diff: int = 22                 # minimum per-pixel colour difference counted as change
+    min_diff: int = 22                 # minimum colour difference counted as change (for a well lit board)
     noise_factor: float = 6.0          # threshold = max(min_diff, noise_factor * median diff)
     min_dart_area: float = 0.00005     # fraction of image area
     max_dart_area: float = 0.03        # above this the change is a hand / person, not a dart
-    min_dart_length: float = 0.035     # fraction of image diagonal
-    min_elongation: float = 2.5        # length / width of the blob
-    merge_distance: float = 0.012      # fraction of diagonal: blobs this close to the dart axis belong to it
-    tip_percentile: float = 0.3        # % of blob pixels allowed beyond the reported tip
-    min_axis_alignment: float = 0.5    # |cos| between blob axis and the image of the board normal
     motion_pixel_diff: int = 25        # low-res motion detection: per pixel threshold
     motion_fraction: float = 0.0015    # fraction of ROI pixels that must change to count as motion
     settle_ms: int = 450               # board must be still this long before analysing
@@ -31,6 +25,8 @@ class DetectionParams:
     normalize_light: bool = True       # compensate exposure / lighting changes before comparing images
     shadow_suppression: bool = True    # drop changes that lie on the board surface in all cameras (shadows)
     auto_tracking: bool = True         # follow small camera movements on the empty board (edge alignment)
+    align_frames: bool = True          # undo the small camera / board movement of every hit before comparing
+    edge_tolerance: float = 0.5        # px an edge may still be off after that without counting as a change
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "DetectionParams":
@@ -66,7 +62,7 @@ class DartObservation:
     length_px: float
     width_px: float
     area_px: int
-    tip_side_method: str                  # 'pose' or 'width'
+    tip_side_method: str                  # how the tip end was found
     quality: float                        # 0..1
     notes: list[str] = field(default_factory=list)
     undistorted: bool = False             # tip/line are in lens-corrected (pinhole) pixel coordinates
@@ -160,6 +156,21 @@ def light_gain(before: np.ndarray, after: np.ndarray, roi: np.ndarray | None = N
     return g
 
 
+def exposure_scale(gray: np.ndarray, roi: np.ndarray | None = None) -> float:
+    """1 for a well lit board (bright segments around 200), less for a dim picture."""
+    vals = gray[::3, ::3] if roi is None else gray[::3, ::3][roi[::3, ::3] > 0]
+    if vals.size == 0:
+        return 1.0
+    return min(max(float(np.percentile(vals, 95)) / 200.0, 0.3), 1.0)
+
+
+def _edge_strength(img: np.ndarray) -> np.ndarray:
+    """Brightness change per pixel around each pixel: what a movement by one pixel would look like."""
+    g = _ch_max(img)
+    mag = cv2.magnitude(cv2.Sobel(g, cv2.CV_32F, 1, 0, scale=1 / 8), cv2.Sobel(g, cv2.CV_32F, 0, 1, scale=1 / 8))
+    return cv2.dilate(mag, np.ones((3, 3), np.uint8))
+
+
 def change_mask(before: np.ndarray, after: np.ndarray, roi: np.ndarray | None,
                 params: DetectionParams) -> ChangeMask:
     a = prepare(before, params.blur_sigma)
@@ -173,8 +184,12 @@ def change_mask(before: np.ndarray, after: np.ndarray, roi: np.ndarray | None,
     if vals.size == 0:
         return ChangeMask(np.zeros(diff.shape, np.uint8), 0.0, float(params.min_diff))
     noise = float(np.median(vals))
-    thr = max(float(params.min_diff), params.noise_factor * noise)
-    mask = ((diff > thr) & roi_bool).astype(np.uint8) * 255
+    # contrast shrinks with the light: a fixed threshold would lose darts in a dim picture
+    thr = max(float(params.min_diff) * exposure_scale(_ch_max(a), roi), params.noise_factor * noise)
+    limit = np.float32(thr)
+    if params.edge_tolerance > 0:
+        limit = thr + params.edge_tolerance * _edge_strength(a)
+    mask = ((diff > limit) & roi_bool).astype(np.uint8) * 255
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     frac = float(np.count_nonzero(mask)) / float(max(np.count_nonzero(roi_bool), 1))
@@ -191,160 +206,13 @@ def motion_score(prev_small: np.ndarray, cur_small: np.ndarray, roi_small: np.nd
         if mp > 5 and abs(mc / mp - 1.0) > 0.01:
             prev_small = np.clip(prev_small.astype(np.float32) * (mc / mp), 0, 255).astype(np.uint8)
     d = cv2.absdiff(prev_small, cur_small)
-    m = d > pixel_diff
+    m = d > pixel_diff * exposure_scale(prev_small, roi_small)
     if roi_small is not None:
         m &= roi_small > 0
         denom = max(int(np.count_nonzero(roi_small)), 1)
     else:
         denom = m.size
     return float(np.count_nonzero(m)) / denom
-
-
-def _pca(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float]:
-    c = points.mean(axis=0)
-    cov = np.cov((points - c).T)
-    evals, evecs = np.linalg.eigh(cov)
-    d = evecs[:, 1]
-    n = np.array([-d[1], d[0]])
-    proj = (points - c) @ d
-    perp = (points - c) @ n
-    length = float(proj.max() - proj.min())
-    width = float(4.0 * perp.std())  # ~full width of a uniformly filled bar
-    return c, d, length, width
-
-
-def _width_profile_tip_side(points: np.ndarray, c: np.ndarray, d: np.ndarray) -> float:
-    """+1 if the narrow end is at +d, -1 if at -d (flights are wide, the steel point is thin)."""
-    n = np.array([-d[1], d[0]])
-    proj = (points - c) @ d
-    perp = np.abs((points - c) @ n)
-    lo, hi = proj.min(), proj.max()
-    span = hi - lo
-    if span <= 0:
-        return 0.0
-    near_lo = perp[proj < lo + 0.25 * span]
-    near_hi = perp[proj > hi - 0.25 * span]
-    if near_lo.size == 0 or near_hi.size == 0:
-        return 0.0
-    w_lo, w_hi = np.percentile(near_lo, 90), np.percentile(near_hi, 90)
-    return 1.0 if w_hi < w_lo else -1.0
-
-
-# --------------------------------------------------------------------------- dart finding
-
-def find_dart(cm: ChangeMask, calib: CameraCalibration | None, params: DetectionParams,
-              cam_id: str = "") -> DartObservation | None:
-    """Locate one new dart in a change mask. Returns None if the change does not look like a dart."""
-    mask = cm.mask
-    h, w = mask.shape
-    diag = math.hypot(w, h)
-    area_img = w * h
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
-    if n <= 1:
-        return None
-    min_area = max(12, params.min_dart_area * area_img)
-    comps = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= min_area * 0.25]
-    if not comps:
-        return None
-    comps.sort(key=lambda i: -stats[i, cv2.CC_STAT_AREA])
-
-    def pts_of(i):
-        ys, xs = np.nonzero(labels == i)
-        return np.column_stack([xs, ys]).astype(np.float64)
-
-    main = pts_of(comps[0])
-    if len(main) < 5:
-        return None
-    pts = main
-    c, d, length, width = _pca(pts)
-    merge_dist = params.merge_distance * diag
-    notes: list[str] = []
-    # merge fragments that lie on the same axis (thin black shafts often vanish against dark board)
-    for i in comps[1:]:
-        q = pts_of(i)
-        nrm = np.array([-d[1], d[0]])
-        perp = np.abs((q - c) @ nrm)
-        along = (q - c) @ d
-        proj_main = (pts - c) @ d
-        gap = max(0.0, along.min() - proj_main.max(), proj_main.min() - along.max())
-        if np.median(perp) < merge_dist + width / 2 and gap < max(0.6 * length, 40):
-            pts = np.vstack([pts, q])
-            c, d, length, width = _pca(pts)
-            notes.append(f"merged fragment {len(q)} px")
-
-    area = len(pts)
-    if area > params.max_dart_area * area_img:
-        return None
-    if area < min_area:
-        return None
-    if length < params.min_dart_length * diag:
-        return None
-    elongation = length / max(width, 1.0)
-    if elongation < params.min_elongation:
-        return None
-
-    # from here on work in lens-corrected pixel coordinates: straight darts stay straight
-    undistorted = False
-    if calib is not None and calib.distorted:
-        pts = calib.undistort_px(pts, (w, h))
-        undistorted = True
-
-    # refine the axis with a robust line fit (less influenced by the flights)
-    line = cv2.fitLine(pts.astype(np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).reshape(-1)
-    d = np.array([line[0], line[1]], dtype=np.float64)
-    d /= np.linalg.norm(d)
-    c = np.array([line[2], line[3]], dtype=np.float64)
-
-    # which end is the tip?
-    proj = (pts - c) @ d
-    lo, hi = float(proj.min()), float(proj.max())
-    end_lo, end_hi = c + d * lo, c + d * hi
-    tip_sign = 0.0
-    method = "width"
-    if calib is not None:
-        # Hypothesis "tip at end_lo": lifting the tip out of the board (+z) must move it towards end_hi.
-        # Only the true tip lies on the board plane, so its z-direction is the reliable one; the other
-        # end usually maps behind the horizon (None) or gives a contradicting sign.
-        scale = np.array(calib.image_size, float) / np.array([w, h], float)
-        z_lo = z_direction_in_image(calib.pose, calib.H, end_lo * scale)
-        z_hi = z_direction_in_image(calib.pose, calib.H, end_hi * scale)
-        score_lo = float(np.dot(z_lo, d)) if z_lo is not None else -1.0
-        score_hi = float(np.dot(z_hi, -d)) if z_hi is not None else -1.0
-        best = max(score_lo, score_hi)
-        alignment = max(abs(score_lo) if z_lo is not None else 0.0, abs(score_hi) if z_hi is not None else 0.0)
-        if (z_lo is not None or z_hi is not None) and alignment < params.min_axis_alignment:
-            # a dart sticks out of the board; this blob lies along the board surface (hand, cable, shadow)
-            return None
-        if best > 0.3 and abs(score_lo - score_hi) > 0.3:
-            tip_sign = -1.0 if score_lo >= score_hi else 1.0
-            method = "pose"
-    width_sign = _width_profile_tip_side(pts, c, d)
-    if method == "pose" and width_sign != 0 and width_sign != tip_sign:
-        notes.append("Spitze: Pose und Breitenprofil uneinig")
-    if tip_sign == 0.0:
-        tip_sign = width_sign or -1.0
-
-    # tip = the extreme of the blob at the tip side, robust to a few stray pixels
-    if tip_sign < 0:
-        t_tip = float(np.percentile(proj, params.tip_percentile))
-    else:
-        t_tip = float(np.percentile(proj, 100 - params.tip_percentile))
-    # take the centre of the thin tip section rather than the pure axis (handles slight fit bias)
-    nrm = np.array([-d[1], d[0]])
-    near = pts[np.abs(proj - t_tip) < max(3.0, 0.03 * length)]
-    offset = float(np.median((near - c) @ nrm)) if len(near) else 0.0
-    tip = c + d * t_tip + nrm * offset
-    direction = -d * tip_sign  # from tip towards the flight
-
-    l_img = line_from_point_dir(tip, direction)
-    quality = float(np.clip(min(elongation / 6.0, 1.0) * min(length / (0.12 * diag), 1.0), 0.05, 1.0))
-    if method == "width":
-        quality *= 0.7
-    return DartObservation(cam_id=cam_id, tip=(float(tip[0]), float(tip[1])),
-                           direction=(float(direction[0]), float(direction[1])),
-                           line=tuple(float(v) for v in l_img), length_px=length, width_px=width,
-                           area_px=int(area), tip_side_method=method, quality=quality, notes=notes,
-                           undistorted=undistorted)
 
 
 # --------------------------------------------------------------------------- shadows (multi camera)

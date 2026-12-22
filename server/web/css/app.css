@@ -251,6 +251,10 @@ textarea { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px sol
 label.check { gap: 10px; font-size: 14px; cursor: pointer; flex-wrap: nowrap; align-items: flex-start; }
 label.check span { line-height: 1.4; }
 label.check input { width: 20px; height: 20px; accent-color: var(--accent); flex: none; margin: 0; }
+.steps { margin: 0 0 12px; padding-left: 22px; }
+.steps li { margin: 8px 0; line-height: 1.45; }
+.throw-count { display: flex; align-items: center; gap: 18px; }
+.throw-count .v { font-size: 56px; font-weight: 900; line-height: 1; font-variant-numeric: tabular-nums; }
 .howto { margin-top: 16px; }
 .howto summary { cursor: pointer; color: var(--accent-2); font-weight: 600; }
 .howto li { margin: 6px 0; line-height: 1.45; }

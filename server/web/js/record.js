@@ -9,6 +9,7 @@ let list = null;
 let lastSig = "";
 let refreshTimer = null;
 let busy = false;
+let exactOpen = false;      // the optional confirm / correct section stays open while recording
 
 const CONDITIONS = ["Tageslicht", "Kunstlicht", "Abends / dunkel", "Ringlicht an", "Ringlicht aus",
   "Person vor dem Board", "Kamera nachjustiert"];
@@ -86,36 +87,27 @@ function renderIdle() {
       ${msg ? `<div class="banner warn">${esc(msg)}</div>` : ""}
       <div class="card">
         <h2>Testaufnahme</h2>
-        <p class="muted" style="margin-top:0">Zeichnet bei echten Würfen alles auf, was die Erkennung sieht: die Standbilder der Kameras,
-          Kalibrierung und Einstellungen – und was wirklich getroffen wurde. Die Aufnahme lässt sich als eine Datei exportieren;
-          mit ihr kann jede Analyse später exakt nachgespielt und die Erkennung gezielt verbessert werden.</p>
-        <div class="grid two">
-          <label class="field">Name<input type="text" data-name maxlength="80" placeholder="z. B. Test LED 1"></label>
-          <label class="field">Bildformat
-            <div class="seg" data-format><button data-v="jpg" class="on">JPEG</button><button data-v="png">PNG (verlustfrei)</button></div>
-            <span class="small" data-format-hint>≈ 0,5 MB pro Wurf, für Tests ausreichend</span></label>
-        </div>
-        <label class="field" style="margin-top:12px">Aufbau / Notizen
-          <textarea data-notes rows="3" maxlength="2000" placeholder="Board, Kameras (Position, Abstand), Licht, Besonderheiten"></textarea></label>
-        <label class="row check" style="margin-top:12px"><input type="checkbox" data-ref checked>
-          <span>Board ist leer – Aufnahme mit frischem Referenzbild beginnen</span></label>
+        <ol class="steps">
+          <li>Board leeren und <b>Aufnahme starten</b>.</li>
+          <li><b>Rund 20 Darts werfen</b>, wie immer in Dreierrunden ziehen. Nichts bestätigen, nichts korrigieren.</li>
+          <li><b>Beenden</b>, exportieren, Datei weitergeben.</li>
+        </ol>
+        <p class="muted small">Die Bilder zeigen, wo jeder Dart wirklich steckt. Gespeichert werden nur Bilder des Boards, Kalibrierung und
+          Einstellungen, keine Kamera-Adressen. Alles bleibt auf diesem Gerät, bis du exportierst.</p>
+        <details class="howto"><summary>Name, Notizen, Bildformat</summary>
+          <div class="grid two" style="margin-top:12px">
+            <label class="field">Name<input type="text" data-name maxlength="80" placeholder="z. B. Test LED 1"></label>
+            <label class="field">Bildformat
+              <div class="seg" data-format><button data-v="jpg" class="on">JPEG</button><button data-v="png">PNG (verlustfrei)</button></div>
+              <span class="small" data-format-hint>≈ 0,5 MB pro Wurf, für Tests ausreichend</span></label>
+          </div>
+          <label class="field" style="margin-top:12px">Aufbau / Notizen
+            <textarea data-notes rows="3" maxlength="2000" placeholder="Board, Kameras (Position, Abstand), Licht, Besonderheiten"></textarea></label>
+          <label class="row check" style="margin-top:12px"><input type="checkbox" data-ref checked>
+            <span>Board ist leer – Aufnahme mit frischem Referenzbild beginnen</span></label>
+        </details>
         <div class="row" style="justify-content:flex-end;margin-top:14px">
           <button class="btn primary big" data-start style="flex:0 1 280px">● Aufnahme starten</button></div>
-        <details class="howto"><summary>So läuft ein guter Test</summary>
-          <ol>
-            <li>Board leeren, Aufnahme starten. Eine <b>Bedingung</b> ist nur nötig, wenn sich das Licht während des Tests ändert.</li>
-            <li>Normal werfen. Nach jedem Wurf das Ergebnis bestätigen (✓) oder korrigieren – am genauesten,
-              indem du die <b>Dartspitze im Kamerabild</b> antippst.</li>
-            <li>Wird ein Dart gar nicht gemeldet: <b>„Dart nicht erkannt“</b> drücken, solange er noch steckt.</li>
-            <li>Meldet die App einen Dart, der nicht da ist: <b>„Kein Dart“</b>.</li>
-            <li>Abwechslungsreich werfen: Single, Double, Triple, Bull, Würfe nah am Draht, Darts, die sich verdecken.
-              Die Abdeckungs-Anzeige hilft dabei.</li>
-            <li>Rund 60 Darts sind ein guter Test. Feste Runden gibt es nicht; die Abdeckungsziele sind nur eine Orientierung.</li>
-            <li>Beenden, exportieren, Datei weitergeben.</li>
-          </ol>
-          <p class="muted small">Gespeichert werden nur Bilder des Boards, Kalibrierung, Einstellungen und deine Angaben –
-            keine Kamera-Adressen. Alles bleibt auf diesem Gerät, bis du exportierst.</p>
-        </details>
       </div>
       <div class="card">
         <h3>Aufnahmen</h3>
@@ -145,8 +137,7 @@ function recRow(r) {
   return `<div class="rec-item">
     <div class="rec-info">
       <strong>${esc(r.name || r.id)}</strong>${r.simulation ? ` <span class="badge">Demo</span>` : ""}${r.active ? ` <span class="badge err">läuft</span>` : ""}
-      <div class="muted small">${r.created ? fmtTime(r.created) : ""} · ${s.darts_known ?? 0} Darts mit Wahrheit · richtig ${fmtPct(s.accuracy)}
-        · ${s.false_alarms ?? 0} Fehlalarme · ${fmtMB(r.size_bytes || 0)}${r.app_version ? ` · v${esc(r.app_version)}` : ""}</div>
+      <div class="muted small">${r.created ? fmtTime(r.created) : ""} · ${s.darts_detected ?? 0} Darts${s.darts_known ? ` · richtig ${fmtPct(s.accuracy)} von ${s.darts_known}` : ""} · ${fmtMB(r.size_bytes || 0)}${r.app_version ? ` · v${esc(r.app_version)}` : ""}</div>
     </div>
     <div class="row">
       <a class="btn sm primary" href="${base}/export.zip" download>⬇ Export</a>
@@ -182,6 +173,10 @@ function renderActive() {
   root.innerHTML = `
     <div class="stack">
       <div class="card rec-head"><div data-head></div><button class="btn danger" data-stop>■ Beenden</button></div>
+      <div class="card throw-count"><div class="v">${s.darts_detected ?? 0}</div>
+        <div>Darts gesehen<div class="muted small">Einfach weiterwerfen, rund 20 reichen. Bestätigen ist nicht nötig.</div></div></div>
+      <details class="howto" data-exact ${exactOpen ? "open" : ""}><summary>Genauer Test: Würfe bestätigen und korrigieren (optional)</summary>
+      <div class="stack" style="margin-top:12px">
       ${focus ? focusCard(focus) : ""}
       <div class="row action-row">
         <button class="btn big" data-missed>Dart nicht erkannt</button>
@@ -218,7 +213,9 @@ function renderActive() {
         <h3>Ereignisse</h3>
         <div class="ev-list">${events.length ? events.map(eventRow).join("") : `<p class="muted">Noch nichts passiert – werfen!</p>`}</div>
       </div>
+      </div></details>
     </div>`;
+  root.querySelector("[data-exact]").ontoggle = (ev) => { exactOpen = ev.currentTarget.open; };
   renderHead();
   bindActive();
 }
@@ -357,12 +354,11 @@ function showSummary(d) {
   const base = `/api/recordings/${encodeURIComponent(d.id)}`;
   openModal("Aufnahme beendet", `
     <div class="stat-tiles">
-      ${tile(s.darts_known ?? 0, "Darts mit Wahrheit")}
-      ${tile(fmtPct(s.accuracy), "richtig")}
+      ${tile(s.darts_detected ?? 0, "Darts gesehen")}
+      ${s.darts_known ? `${tile(fmtPct(s.accuracy), `richtig (von ${s.darts_known})`)}
       ${tile(s.missed ?? 0, "nicht erkannt")}
-      ${tile(s.false_alarms ?? 0, "Fehlalarme")}
+      ${tile(s.false_alarms ?? 0, "Fehlalarme")}` : ""}
     </div>
-    ${s.unconfirmed ? `<p class="banner warn" style="margin-top:12px">${s.unconfirmed} erkannte Darts sind nicht bestätigt – sie zählen in der Auswertung nicht als richtig.</p>` : ""}
     <p class="muted">${fmtMB(d.size_bytes || 0)} · ${s.analyses ?? 0} Analysen · ${fmtDur(s.duration_s || 0)}</p>
     <div class="row" style="justify-content:flex-end"><a class="btn primary" href="${base}/export.zip" download>⬇ Exportieren</a></div>`);
 }

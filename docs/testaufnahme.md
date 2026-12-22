@@ -6,6 +6,15 @@ am Rechner exakt nachgespielt werden: mit derselben Kalibrierung, denselben Refe
 So lässt sich die Erkennung gezielt an deinem Board, deinen Kameras und deinem Licht verbessern, und jede Änderung
 lässt sich an deinen Würfen messen, bevor sie ausgeliefert wird.
 
+## Kurzfassung
+
+1. Board leeren, Tab **Aufnahme** → **Aufnahme starten**.
+2. **Rund 20 Darts werfen**, wie immer in Dreierrunden ziehen. Nichts bestätigen, nichts korrigieren.
+3. **Beenden**, **Exportieren**, ZIP-Datei weitergeben.
+
+Wo die Darts wirklich steckten, lässt sich später aus den Bildern ablesen. Der Rest dieser Anleitung ist nur für einen genaueren
+Test mit sofortiger Trefferquote nötig.
+
 ## Was gespeichert wird
 
 | Inhalt | Wozu |
@@ -25,7 +34,9 @@ Speicherbedarf: etwa **0,5 MB pro Wurf** im Format JPEG (Standard), etwa 3 MB im
 wenn kleinste Details untersucht werden sollen). Ein Test mit 60 Darts ergibt rund 30–40 MB. Wird der Speicher
 knapp (unter 400 MB frei), beendet DartVision die Aufnahme automatisch.
 
-## Ablauf
+## Genauer Test (optional)
+
+Die Knöpfe dafür stehen während der Aufnahme unter *Genauer Test*.
 
 1. **Vorbereiten**: Kameras kalibriert (Tab *Kalibrieren*, Feinjustierung grün), Board leer.
 2. Tab **Aufnahme** → Name vergeben (z. B. „Test LED 1“), unter *Aufbau / Notizen* kurz den Aufbau beschreiben
@@ -119,7 +130,7 @@ Schlechter als in der Aufnahme (1): …
 | `-q` | ohne Ereignislisten |
 
 Jede Analyse wird **für sich** nachgespielt: Ein geändertes Ergebnis verändert die folgenden nicht. JPEG-Bilder
-weichen minimal von dem ab, was die Live-Erkennung sah (Positionen typisch um wenige Hundertstel Millimeter, in
+weichen minimal von dem ab, was die Live-Erkennung sah (Positionen typisch um ein bis zwei Zehntel Millimeter, in
 Grenzfällen mehr). Für Vergleiche von Einstellungen deshalb `--basis` verwenden (Replay gegen Replay ist exakt) oder
 im Format PNG aufnehmen.
 

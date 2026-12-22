@@ -7,8 +7,10 @@
 """
 
 import argparse
+import os
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
@@ -16,11 +18,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
 from app.bench import CONDITIONS, run  # noqa: E402
 
 
+def measure(name: str, opts: dict) -> str:
+    t0 = time.time()
+    return f"{run(CONDITIONS[name], **opts).row()}   ({time.time() - t0:.0f} s)"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("conditions", nargs="*", help=f"one or more of: {', '.join(CONDITIONS)}")
     ap.add_argument("--rounds", type=int, default=12, help="3-dart rounds per condition")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="conditions measured at the same time")
     ap.add_argument("--no-autocal", action="store_true", help="only the clicked calibration points")
     ap.add_argument("--no-tracking", action="store_true", help="no drift tracking of the calibration")
     ap.add_argument("--record", type=Path, metavar="ORDNER",
@@ -36,11 +44,14 @@ def main() -> None:
         recorder = Recorder(a.record, f"{__version__} (benchmark)", min_free_bytes=0)
         recorder.start("Benchmark " + ", ".join(names), notes=f"seed {a.seed}, {a.rounds} Runden",
                        context={"simulation": True})
-    for n in names:
-        t0 = time.time()
-        res = run(CONDITIONS[n], rounds=a.rounds, seed=a.seed, autocal=not a.no_autocal,
-                  tracking=not a.no_tracking, verbose=a.verbose, recorder=recorder)
-        print(f"{res.row()}   ({time.time() - t0:.0f} s)", flush=True)
+    opts = dict(rounds=a.rounds, seed=a.seed, autocal=not a.no_autocal, tracking=not a.no_tracking, verbose=a.verbose)
+    if recorder is not None or a.jobs <= 1:
+        for n in names:
+            print(measure(n, {**opts, "recorder": recorder}), flush=True)
+    else:
+        with ProcessPoolExecutor(a.jobs) as pool:
+            for row in pool.map(measure, names, [opts] * len(names)):
+                print(row, flush=True)
     if recorder is not None:
         rid = recorder.stop("benchmark")
         recorder.flush()

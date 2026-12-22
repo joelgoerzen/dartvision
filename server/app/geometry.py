@@ -257,21 +257,6 @@ def pose_from_homography(H: np.ndarray, image_size: tuple[int, int], focal_hint:
     return CameraPose(K=K, R=R, t=t, focal_estimated=estimated)
 
 
-def z_direction_in_image(pose: CameraPose, H: np.ndarray, p_img, step_mm: float = 10.0) -> np.ndarray | None:
-    """Unit image direction in which a point on the board moves when lifted out of the board (+z)."""
-    G = np.linalg.inv(H)
-    b = apply_h(G, p_img)
-    if not np.all(np.isfinite(b)):
-        return None
-    p0 = pose.project([b[0], b[1], 0.0])
-    p1 = pose.project([b[0], b[1], step_mm])
-    if p0 is None or p1 is None:
-        return None
-    d = p1 - p0
-    n = np.linalg.norm(d)
-    return d / n if n > EPS else None
-
-
 def board_region_polygon(pose: CameraPose, image_size: tuple[int, int], radius_mm: float = 185.0,
                          max_height_mm: float = 170.0, n: int = 72, dist=None) -> np.ndarray:
     """Image polygon (convex hull) that can contain any dart stuck in the board."""

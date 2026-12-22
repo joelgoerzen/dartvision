@@ -139,6 +139,7 @@ class SimDart:
     tilt_dir_deg: float = 90.0     # direction (in board plane) the flight leans towards
     spin_deg: float = 0.0          # rotation of the flights around the axis
     flight_color: tuple[int, int, int] = (40, 40, 210)
+    dark: bool = False             # black barrel and shaft
 
     @property
     def axis(self) -> np.ndarray:
@@ -206,6 +207,8 @@ def _draw_dart(img: np.ndarray, pose: CameraPose, dart: SimDart, ss: int) -> Non
             continue
         nrm = np.array([-d[1], d[0]]) / n
         quad = np.array([pa + nrm * ra, pb + nrm * rb, pb - nrm * rb, pa - nrm * ra])
+        if dart.dark:
+            col = tuple(int(v * 0.4) for v in col) if s0 > 0 else col
         parts.append(((pose.depth(A) + pose.depth(B)) / 2, quad, col, (pa, ra), (pb, rb)))
     items = [(d, "poly", q, c) for d, q, c in polys] + [(d, "part", (q, ea, eb), c) for d, q, c, ea, eb in parts]
     items.sort(key=lambda it: -it[0])

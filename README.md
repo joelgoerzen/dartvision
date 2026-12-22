@@ -22,14 +22,18 @@ the cameras only stream JPEG frames over WLAN, all image processing runs on the 
    segment borders in the image (search along the imaged edge normals with a wire-tolerant step filter, robust
    Gauss-Newton over homography + radial lens distortion k1/k2, coarse to fine). This removes click noise and corrects
    wide-angle lens distortion. The camera pose and focal length are recovered from the refined homography.
-2. When the board has been still for `settle_ms`, a few frames are averaged and compared with the previous still image.
+2. When the board has been still for `settle_ms`, a few frames are averaged and **aligned with the empty-board image**
+   (optical flow on the board surface, `register.py`), because every hit shifts the board or the cameras by a pixel or two.
+   The result is compared with the previous still image. If only one camera sees a change, the others get a moment to catch up.
    A smooth gain field (robust quadratic fit, darts are outliers) compensates exposure and lighting changes first.
    Pixels that changed **and** differ from the empty-board reference are "new"; those that now look like the empty
    board again were "removed" (pulled dart).
 3. **Shadows** are removed by plane parallax: a shadow lies on the board surface, so it maps between the cameras through
    the board homographies and darkens the board the same way in all of them; a dart sticks out of the board and does not.
-4. The new blob is checked for dart shape (length, slenderness, alignment with the image of the board normal) and a
-   robust line is fitted in lens-corrected coordinates. The camera pose tells which end is the tip.
+4. The dart is found by **fitting a 3D dart model to all cameras at once** (`match.py`): every camera proposes straight
+   lines through the changed pixels, two lines from two cameras define one axis in space, and that axis is projected back
+   and compared with every picture (rod of known length, starts on the board, nothing beside or below it, parts hidden by
+   other darts are neutral). The best axis is then refined to sub-pixel accuracy in each picture.
 5. Each camera's dart axis, projected onto the board plane, is a line through the impact point. All lines and tips are
    fused by weighted least squares (tips have large uncertainty along the viewing direction, lines are precise across it)
    with outlier rejection. The result gives the segment, an uncertainty in mm and a confidence (chance of being on the
@@ -40,19 +44,27 @@ the cameras only stream JPEG frames over WLAN, all image processing runs on the 
 
 ### Accuracy (synthetic benchmark, `python tools/benchmark.py`)
 
-36 throws per condition, two cameras, through the real detection engine, same simulator and seeds for both versions.
+24 throws per condition (`--rounds 8`), two cameras, through the real detection engine. "0.2.0" is the previous detection on
+the same conditions; the older conditions were already fine there.
 
-| Condition | 0.1.1 correct | 0.1.1 median | 0.2.0 correct | 0.2.0 median |
-|---|---|---|---|---|
-| ideal (exact clicks) | 35/36 | 0.95 mm | 35/36 | 0.55 mm |
-| click noise 1.5 px | 35/36 | 0.79 mm | 35/36 | 0.55 mm |
-| stream (noise, blur, JPEG 75) | 35/36 | 0.84 mm | 35/36 | 0.56 mm |
-| lens distortion k1 = −0.28 | 31/36 | 3.68 mm | 35/36 | 0.54 mm |
-| shadows, light above the board | 25/36 | 6.59 mm | 33/36 | 0.83 mm |
-| shadows, light from the side | 32/36 | 1.32 mm | 33/36 | 0.62 mm |
-| exposure / lighting changes | 19/36 (9 missed) | 2.80 mm | 35/36 | 0.58 mm |
-| camera knocked by 0.6° | 20/36 | 5.65 mm | 35/36 | 0.57 mm |
-| everything combined | 10/36 (7 missed) | 21.2 mm | 33/36 | 0.73 mm |
+| Condition | 0.2.0 correct | now correct | now median |
+|---|---|---|---|
+| **cameras shaken by every hit (0.1°, 1–2 px)** | 4/24 | 23/24 | 0.59 mm |
+| **dim light** | 14/24 | 23/24 | 0.58 mm |
+| **everyday: shaken, dim, ceiling light, grouped and nudged darts** | 3/24 | 23/24 | 0.54 mm |
+| **everyday, darker, black darts** | 5/24 | 24/24 | 0.42 mm |
+| ideal (exact clicks) | | 23/24 | 0.69 mm |
+| click noise 1.5 px | | 23/24 | 0.69 mm |
+| stream (noise, blur, JPEG 75) | | 23/24 | 0.69 mm |
+| lens distortion k1 = −0.28 | | 23/24 | 0.68 mm |
+| shadows, light above the board | | 22/24 | 0.70 mm |
+| shadows, light from the side | | 23/24 | 0.58 mm |
+| exposure / lighting changes | | 23/24 | 0.59 mm |
+| camera knocked by 0.6° | | 23/24 | 0.64 mm |
+| everything of the older conditions combined | | 23/24 | 0.66 mm |
+
+**These are simulated pictures.** Version 0.2.0 also looked good here until the conditions in bold were added, while a real tester
+saw at most one dart in three scored correctly. Only a recording from a real board shows the real hit rate.
 
 The remaining wrong ones are mostly darts within 1 mm of a wire, and long hard shadows from a single point light.
 Real cameras will be worse (sensor quirks, motion blur, real lighting); the app logs corrections, so you can see the
@@ -75,7 +87,7 @@ python tools/replay.py recording.zip --basis --set min_diff=18 --captures out/
 
 | Path | Content |
 |---|---|
-| `server/app/` | Python server (FastAPI). `board.py` scoring, `geometry.py` homography/pose/lens distortion/fusion, `autocal.py` edge-based calibration refinement and drift tracking, `detector.py` image analysis (light correction, shadows), `locate.py` per-camera → board position, `engine.py` state machine, `recorder.py` test recordings, `replay.py` replay + evaluation, `games/` rules, `simulation.py`/`simcam.py` virtual board + cameras, `bench.py` accuracy benchmark |
+| `server/app/` | Python server (FastAPI). `board.py` scoring, `geometry.py` homography/pose/lens distortion/fusion, `autocal.py` edge-based calibration refinement and drift tracking, `register.py` alignment of shaken pictures, `detector.py` image analysis (light correction, shadows), `match.py` dart model fitting, `locate.py` per-camera → board position, `engine.py` state machine, `recorder.py` test recordings, `replay.py` replay + evaluation, `games/` rules, `simulation.py`/`simcam.py` virtual board + cameras, `bench.py` accuracy benchmark |
 | `server/web/` | Web app (plain ES modules, no build step) |
 | `server/tests/` | pytest: scoring, geometry, full vision pipeline on rendered images, engine with live simulated cameras, games, API |
 | `firmware/DartCam/` | ESP32-S3 camera firmware (Arduino, esp32 core 3.x) |
