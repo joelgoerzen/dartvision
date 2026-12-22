@@ -2,7 +2,7 @@ manifestVersion: 1
 id: eigen-dartvision
 category: gaming
 name: DartVision
-version: "0.2.0"
+version: "0.3.0"
 tagline: Automatische Dart-Erkennung mit ESP32-Kameras
 icon: https://raw.githubusercontent.com/joelgoerzen/umbrel-app-store/main/eigen-dartvision/icon.svg
 description: >-
@@ -28,12 +28,11 @@ path: ""
 defaultUsername: ""
 defaultPassword: ""
 releaseNotes: >-
-  Deutlich bessere Kameraerkennung: automatische Feinjustierung der Kalibrierung an den Board-Kanten,
-  Korrektur der Linsenverzeichnung, Licht- und Schattenausgleich, automatische Nachführung leicht
-  verschobener Kameras und Hinweise zur Bildqualität pro Kamera.
+  Erkennung für echte Boards: Verwackeln durch Treffer und schwaches Licht werden ausgeglichen, und eine
+  neue Dartsuche gleicht ein 3D-Dartmodell mit allen Kameras zugleich ab. Kalibrierung und Einstellungen
+  bleiben erhalten. In der Simulation deutlich besser, am echten Board noch nicht bestätigt.
 
 
-  Neu: Tab Aufnahme für Testaufnahmen. Echte Würfe werden mit Kamerabildern aufgezeichnet, bestätigt
-  oder korrigiert und als ZIP-Datei exportiert, damit die Erkennung gezielt verbessert werden kann.
+  Testaufnahme ohne Bestätigen: starten, rund 20 Darts werfen, exportieren.
 submitter: Joel
 submission: ""
