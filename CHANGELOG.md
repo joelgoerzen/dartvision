@@ -1,6 +1,8 @@
 # Changelog
 
-## Unveröffentlicht
+## 0.3.0 – Erkennung für echte Boards
+
+Gemessen mit simulierten Bildern; am echten Board noch nicht bestätigt.
 
 ### Behoben
 - **Verwackeln**: Jeder Treffer verschiebt Board oder Kamera um ein bis zwei Pixel. Dadurch galten alle Drähte und Feldkanten als

@@ -47,7 +47,7 @@ the cameras only stream JPEG frames over WLAN, all image processing runs on the 
 24 throws per condition (`--rounds 8`), two cameras, through the real detection engine. "0.2.0" is the previous detection on
 the same conditions; the older conditions were already fine there.
 
-| Condition | 0.2.0 correct | now correct | now median |
+| Condition | 0.2.0 correct | 0.3.0 correct | 0.3.0 median |
 |---|---|---|---|
 | **cameras shaken by every hit (0.1°, 1–2 px)** | 4/24 | 23/24 | 0.59 mm |
 | **dim light** | 14/24 | 23/24 | 0.58 mm |
